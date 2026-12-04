@@ -83,8 +83,13 @@ earlier is `unknown`. `ResolvedOffer.issuerDid` is the DID the issuer's metadata
 verified, or null for an X.509 issuer: show it instead of the self-declared display name. A credential of that path is stored with
 `issuer_did`: add the nullable column to an existing table (`ALTER TABLE credentials ADD COLUMN
 issuer_did TEXT`) and store it in `insert`; rows without it read as X.509. Views carry `trustPath`
-and `issuerDid`; on the DID path `issuerName` is always null: show the shortened DID, never the
-issuer's web origin as a name.
+and `issuerDid`; on the DID path `issuerName` is always null and `issuerDisplayName` (accept result,
+`credentials.get`, `refreshStatus`, presentation matches; absent on the X.509 path) is the name the
+recognising body wrote for the DID in the CertNet trust registry (ADR-0020 decision 13). It comes only
+from a recognition check that passed in that same call and is never stored: when CertNet cannot be
+reached, or the issuer is no longer recognised, it is null. Show it with the full DID and a note that
+the recognising body wrote it on CertNet; with null show the DID alone, never the issuer's web origin
+or its self-declared metadata name.
 
 The data key must not require biometrics: ADR-0009 section 3 asks only that it be readable while
 the device is unlocked, and on Android a biometric re-enrolment permanently invalidates a key

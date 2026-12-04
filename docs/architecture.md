@@ -13,7 +13,7 @@ call the SDK (ADR-0005).
 | Package | Runs on | Contains | Runtime dependencies (pinned exactly) |
 |---|---|---|---|
 | `@identra/sdk-core` | Node, browser, React Native | Interfaces, JWS, X.509 chain validation, SD-JWT VC issue / present / verify, verification policy, status list, trust list, product chain, `did:jwk`, the DID trust path (`did:certnet` resolver and CertNet trust registry over the injected fetch, section 11) | `@sd-jwt/core`, `@sd-jwt/sd-jwt-vc`, `@owf/token-status-list`, `micro-key-producer`, `zod` (only to set its `jitless` configuration) |
-| `@identra/sdk-core/text` | everywhere | `UNSAFE_DISPLAY_TEXT`, the one character class refused in text shown to a person (also exported by the main entry) | none |
+| `@identra/sdk-core/text` | everywhere | `UNSAFE_DISPLAY_TEXT`, the one character class refused in text shown to a person, and `sanitizeIssuerDisplayName`, the rule for a DID issuer's CertNet name (section 11) (both also exported by the main entry) | none |
 | `@identra/sdk-core/webcrypto` | Node, browser | `Signer` / `Verifier` / `Hasher` / `RandomSource` on `globalThis.crypto` | none |
 | `@identra/sdk-server` | Node | Key store, OpenID4VCI issuer (section 8), status list and trust list signing (section 7), OpenID4VP verifier (section 9), product-chain append check (section 10) | `@openid4vc/openid4vci`, `@openid4vc/openid4vp`, `@openid4vc/oauth2`, `dcql`, `jose` |
 | `@identra/sdk-app` | React Native, Node (simulated wallet) | `@noble` crypto adapters, JWE, `WalletKeyStore`, credential vault, backup catalogue, the wallet object: OpenID4VCI client (section 8), OpenID4VP wallet (section 9) | `@noble/curves`, `@noble/hashes`, `@noble/ciphers`, `@openid4vc/openid4vci`, `@openid4vc/openid4vp`, `@openid4vc/oauth2`, `dcql` |
@@ -85,11 +85,12 @@ interface TrustRegistry {
   lookup(fingerprint: string, at?: Date): Promise<TrustEntry | null>;
 }
 interface TrustEntry { maToChuc: string; ten: string; mucDich: 'vc' | 'status' | 'request'; vct?: string[]; congDoan?: string[] }
-interface DidResolver { resolve(did: string, opts?: { versionTime?: string }): Promise<DidResolutionResult> }  // did:jwk (tests), did:certnet (section 11)
+interface DidResolver { resolve(did: string, opts?: { versionTime?: string }): Promise<DidResolutionResult> }  // did:jwk (tests), did:certnet (section 11; versionTime refused)
 interface DidTrustRegistry {
-  // Whether `did` is recognised for `vct` at `at` (section 11); never a display name.
+  // Whether `did` is recognised for `vct` at `at` (section 11); with trusted: true, the registry's
+  // display name (verify passes it through sanitizeIssuerDisplayName again; absent / null = no name).
   // Rejects with TrustListUnavailableError when no usable answer was obtained.
-  lookupIssuer(did: string, vct: string, at: Date): Promise<{ trusted: true } | { trusted: false; detail: string }>;
+  lookupIssuer(did: string, vct: string, at: Date): Promise<{ trusted: true; displayName?: string | null } | { trusted: false; detail: string }>;
 }
 ```
 
@@ -160,7 +161,8 @@ type VerifiedCredential = {             // only when steps 1–4 passed
   | { trustPath: 'x509'; fingerprint: string;
       issuer: { maToChuc: string; ten: string } | null }   // null unless step 7 passed
   | { trustPath: 'did'; issuerDid: string;                // = iss
-      issuer: null }                                      // no display name on the DID path (section 11)
+      issuerDisplayName: string | null;                   // CertNet trust registry name, null unless step 7 passed (section 11)
+      issuer: null }                                      // no X.509 trust-list entry on the DID path
 );
 ```
 
@@ -695,14 +697,14 @@ createWallet({ keyStore, vault, fetch, random, clock, trustedRoots, trustListUrl
                allowedOrigins? /* exact origins of offers and presentation requests */,
                dpki? /* { resolver, trustRegistry, network? }: the DID trust path, section 11 */ })
 wallet.offers.resolve(qrText) → { ok: true, offer: ResolvedOffer /* incl. issuerOrigin, issuerDid: string | null, readonly codeRedeemed */ } | WalletFailure
-wallet.offers.accept(offer, { txCode }) → { ok: true, credentialId, vct, issuerName: string | null, issuerDid? /* DID path only */, status: 'valid' | 'unknown' }
+wallet.offers.accept(offer, { txCode }) → { ok: true, credentialId, vct, issuerName: string | null, issuerDid?, issuerDisplayName?: string | null /* both DID path only */, status: 'valid' | 'unknown' }
                                         | { ok: false, code, checks?, retryable: boolean, codeRedeemed: boolean }
 wallet.offers.discard(offer) → Promise<void>   // forget a held token / pending credential (deletes its key)
 wallet.credentials.list() → CredentialSummary[]            // metadata only, no decryption
 // CredentialSummary = { id, vct, issuerUri, trustPath: 'x509' | 'did', issuerDid: string | null, status, statusCheckedAt, createdAt }
-// CredentialDetails = CredentialSummary & { issuerName /* null on the DID path */, iat, claims }
+// CredentialDetails = CredentialSummary & { issuerName /* null on the DID path */, issuerDisplayName? /* DID path only */, iat, claims }
 wallet.credentials.get(id) → { ok: true, credential: CredentialDetails } | WalletFailure
-wallet.credentials.refreshStatus(id) → { ok: true, status, checks } | WalletFailure
+wallet.credentials.refreshStatus(id) → { ok: true, status, checks, checkedAt, lastValidAt, issuerDisplayName? /* DID path only */ } | WalletFailure
 wallet.credentials.remove(id) → { ok: true } | WalletFailure   // row and key
 // WalletFailure = { ok: false, code: WalletErrorCode, checks? }
 ```
@@ -829,7 +831,17 @@ credential with a DID `kid` fails `did_resolution` (`CREDENTIAL_INVALID`); and
 - `get` (and the presentation matches) give `issuerName` only from a passing
   `issuer_trust` check of the stored credential (chain, signature, purpose `vc`,
   the leaf's organisation, the entry's `vct`; no status list is requested), else null;
-  always null on the DID path, which has no names (no gateway request is made for it).
+  always null on the DID path. A DID-path view has `issuerDisplayName` instead
+  (absent on the X.509 path): the CertNet trust registry name (section 11) from a
+  recognition check made in that same call (one registry request; the DID document
+  may come from the resolver's cache; no status list), else null. The accept result
+  carries the name of the receipt check, `refreshStatus` that of its re-check. The
+  name is never stored: when a later check cannot reach CertNet
+  (`DID_RESOLUTION_UNAVAILABLE`, `TRUST_LIST_UNAVAILABLE`), the issuer is rejected or
+  no longer recognised for the type, or the wallet has no `dpki` (then no request is
+  made), the view shows the DID alone, never a name remembered from an earlier
+  check. Show the name with the full DID and a line saying the recognising body
+  wrote it on CertNet (ADR-0020 decision 13).
 - Stored record: the row's `issuer` is the credential issuer URL on both paths
   (what the backup catalogue keeps and a new phone asks again); the column
   `issuer_did` (nullable) holds the DID of a DID-path credential and is bound to the
@@ -838,9 +850,9 @@ credential with a DID `kid` fails `did_resolution` (`CREDENTIAL_INVALID`); and
   reads as X.509 and opens as before: the associated data of such a row is
   unchanged. Views (`CredentialSummary`, `CredentialDetails`, `PresentationMatch`)
   carry `trustPath` (`'did'` iff the row has an issuer DID) and `issuerDid`, so the
-  UI can say "checked through CertNet" or "checked through a certificate" and show
-  the shortened DID instead of a name; it must never fall back to the issuer's web
-  origin as a name. An existing table needs `ALTER TABLE credentials ADD COLUMN
+  UI can say "checked through CertNet" or "checked through a certificate"; on the
+  DID path it shows the DID (with `issuerDisplayName` when there is one); it must
+  never fall back to the issuer's web origin or its metadata name as a name. An existing table needs `ALTER TABLE credentials ADD COLUMN
   issuer_did TEXT` (`CREDENTIALS_TABLE_DDL` has it).
 - `remove` deletes the key first, then the row (`vault.removeWithKey`): a row
   without its key is detectable, a key without its row is not; calling it again
@@ -986,9 +998,10 @@ createPresentationVerifier({
   back, so the session can still complete — then the session key and the request
   record are deleted (a failure of this cleanup is ignored: the result stands, the
   records expire by their TTL). The stored result is `{ ok, checks: [{ id, ok, code }],
-  claims?, trustPath?, issuer?, issuerDid?, verifiedAt }`: claims, `trustPath` and the
+  claims?, trustPath?, issuer?, issuerDid?, issuerDisplayName?, verifiedAt }`: claims, `trustPath` and the
   issuer only when ok — `trustPath: 'x509'` with `issuer: { maToChuc, ten }` from the
-  trust list, or `trustPath: 'did'` with `issuerDid` and no name (section 11) —;
+  trust list, or `trustPath: 'did'` with `issuerDid` and `issuerDisplayName` (the
+  CertNet trust registry name, or null; section 11) —;
   claims = the string claims of the satisfied claim set only; any other disclosed
   claim is dropped, not stored and not a failure. Answer `200 {}`. The verifier itself
   stays identified by X.509 (`x509_hash:`). Without `dpki` a credential with a DID
@@ -1012,7 +1025,7 @@ first two deleted when the session is final), `attempts:<requestId>` (300 s),
 wallet.presentations.resolve(qrText) → { ok: true, request: ResolvedPresentation } | WalletFailure
 // ResolvedPresentation = { clientId, verifier: { trusted: true, ten, maToChuc } | { trusted: false },
 //   warning?: 'VERIFIER_NOT_TRUSTED', purpose?, expiresAt,
-//   matches: [{ credentialId, vct, issuerName, trustPath, issuerDid, claimSets: [{ index, claims: string[] }] }],
+//   matches: [{ credentialId, vct, issuerName, issuerDisplayName? /* DID path only */, trustPath, issuerDid, claimSets: [{ index, claims: string[] }] }],
 //   pinned: { credentialId, claimSetIndex, sends } | null }
 wallet.presentations.submit(request, { credentialId, claimSetIndex, allowUntrusted? })
   → { ok: true } | WalletFailure | { ok: false, code: 'DID_RESOLUTION_UNAVAILABLE', delivered: true }
@@ -1315,11 +1328,13 @@ Known limits:
 A second way to recognise an issuer, beside the X.509 path, which keeps its
 behaviour exactly. The issuer is a `did:certnet` DID; its key comes from the
 CertNet gateway (`x/did`) and its recognition from the CertNet trust registry
-(TIR, `x/trust`), both read over the injected `HttpFetch` only (CertNet spec of
-25/11, `4-openapi.yaml`). One issuer uses one path. Identities of the two paths
-(certificate fingerprints, DIDs) are never mapped onto each other: a DID
-credential is shown under its DID, never under a name from the trust list, and
-the name a credential claims for itself is never shown.
+(TIR, `x/trust`), both read over the injected `HttpFetch` only (CertNet contract
+0.2.0 of 03/12, `3-openapi-0.2.0.yaml`, and its test vectors). One issuer uses one
+path. Identities of the two paths (certificate fingerprints, DIDs) are never
+mapped onto each other: a DID credential is shown under its DID, with the name
+the CertNet trust registry gives that DID when it has a usable one (below),
+never under a name from the X.509 trust list; the name a credential or its
+issuer's metadata claims for itself is never shown.
 
 The path is a choice of each verifier: `verifyPresentation` /
 `verifyStoredCredential` take it only with the option `dpki: { resolver,
@@ -1340,7 +1355,13 @@ configuration:
   other is refused without a request.
 - Every request: `GET`, `accept: application/json`, `timeoutMs: 5000`, `maxBytes`
   65 536 (`CERTNET_RESPONSE_MAX_BYTES`, compared with the UTF-8 byte length);
-  the path parameter is `encodeURIComponent(did)`.
+  the path parameter is `encodeURIComponent(did)`. The only query parameter ever
+  sent is `vcType` to the trust registry: never `versionTime`, `versionId`,
+  `atTime` or `prove`.
+- `chain.blockHeight` and a `proof` in an answer are tolerated and never read
+  (ADR-0020 decision 15): the Merkle proof is not checked, since that needs a
+  trusted `appHash` (a light client following CertNet's validators). The gateway
+  stays trusted configuration (limitations below).
 
 `did_resolution` (step 3 of the DID path), in this order; no request is made
 before the first three rows pass:
@@ -1350,19 +1371,21 @@ before the first three rows pass:
 | `dpki` was given | `DID_RESOLUTION_FAILED` |
 | `kid` is `<did>#<fragment>`: one `#`, both parts non-empty | `KEY_NOT_FOUND` |
 | `iss` is exactly the DID of `kid` | `ISSUER_MISMATCH` |
-| The DID is `did:certnet` of the configured network; the gateway answers 200 with a `DidResolutionResult` whose `did` and `document.id` are that DID, every verification method has `id` starting with `<did>#`, `controller` that DID, string `type`, object `publicKeyJwk`, no two share an `id`, `authentication` / `assertionMethod` / `capabilityInvocation` / `@context` are lists of strings when present, and `metadata.deactivated` is not `true`. 404, 410, 422 and a 200 that breaks any of this are definitive | `DID_RESOLUTION_FAILED` |
-| The gateway gave no usable answer: 5xx, any other status (3xx, 501 included), timeout or fetch rejection, oversized or non-JSON body. "Not checked yet", never "forged" | `DID_RESOLUTION_UNAVAILABLE` |
-| A verification method has `id` = `kid`, and `kid` is in `assertionMethod` | `KEY_NOT_FOUND` |
+| The DID is `did:certnet` of the configured network; the gateway answers 200 with a `DidResolutionResult` whose `did` and `document.id` are that DID, every verification method has `id` starting with `<did>#`, `controller` that DID, string `type`, object `publicKeyJwk`, no two share an `id`, `authentication` / `assertionMethod` / `capabilityInvocation` / `@context` are lists of strings when present, `metadata.deactivated` and `document.deactivated` are booleans when present and neither is `true`. The methods may be several and of any key type: one Ed25519 method does not make the document unusable. 404, 410 (`DID_DEACTIVATED`), 422 and a 200 that breaks any of this are definitive | `DID_RESOLUTION_FAILED` |
+| The gateway gave no usable answer: 5xx, 429, any other status (3xx included), timeout or fetch rejection, oversized or non-JSON body. "Not checked yet", never "forged" | `DID_RESOLUTION_UNAVAILABLE` |
+| A verification method of the CURRENT document has `id` = `kid`, and `kid` is in its `assertionMethod` (a key removed from the document, or present but not in `assertionMethod`, fails) | `KEY_NOT_FOUND` |
 | Its `publicKeyJwk` is a valid EC P-256 public key (`normalizeEcPublicJwk`: no private member, point on the curve); any other key (Ed25519) | `ALG_NOT_ALLOWED` |
 
 The resolver never throws for bad input. A failure has `didDocument: null` and
 `didResolutionMetadata.error` from `DID_CERTNET_ERRORS`: `invalidDid` (shape,
-network, 422), `notFound` (404), `deactivated` (410 or `metadata.deactivated`),
-`invalidDidDocument` (a 200 outside the contract), `versionTimeNotSupported`, and
-`temporarilyUnavailable` (`DID_RESOLUTION_UNAVAILABLE_ERROR`), the only one that
-means "try later". `resolveDidVerificationKey(kid, resolver)` maps these to the
-codes of the table. A given `versionTime` is that explicit failure, without a
-request (the gateway of 25/11 answers 501). Successful resolutions only are
+network, 422), `notFound` (404), `deactivated` (410, `metadata.deactivated` or
+`document.deactivated`), `invalidDidDocument` (a 200 outside the contract),
+`versionTimeNotSupported`, and `temporarilyUnavailable`
+(`DID_RESOLUTION_UNAVAILABLE_ERROR`), the only one that means "try later".
+`resolveDidVerificationKey(kid, resolver)` maps these to the codes of the table.
+A given `versionTime` is that explicit failure, without a request: CertNet 0.2.0
+can resolve a past version, but Identra deliberately never resolves at signing
+time (ADR-0020 decision 12; below). Successful resolutions only are
 cached, per DID, for `cacheSeconds` counted from the fetch by `clock`; a clock
 that stepped back makes the entry stale; at most `maxEntries` DIDs, the least
 recently used dropped first (a hit counts as a use); every caller gets its own
@@ -1370,19 +1393,67 @@ copy. Concurrent resolutions of one DID share one gateway request (its failure
 is not cached). The credential and its status
 list share one resolution.
 
+Key lifecycle (ADR-0020 decision 12): a credential, and a status list, verify
+only while their `kid` is an `assertionMethod` key of the DID's CURRENT
+document. The signing time is not used: `iat` is written by whoever holds the
+key, so a removed (possibly leaked) key could otherwise sign back-dated
+credentials that a historic document would confirm. Guidance for issuers:
+
+- Routine rotation: add the new key under a new fragment
+  (`POST /v1/dids/{did}/verification-methods`) and sign new credentials with it;
+  keep the old key listed in `assertionMethod` until every credential it signed
+  has expired or been reissued, then remove it. With both listed, credentials of
+  either key verify.
+- Removing a key (`DELETE …/verification-methods/{vmId}`, or CertNet's rotate
+  `PUT`, which replaces it) invalidates everything it signed, back-dated forgeries
+  included: they fail with `KEY_NOT_FOUND` at the next check (at the latest after
+  the resolver cache, 60 s by default, 300 s at most). Do this for a compromised
+  key, then reissue.
+- A deactivated DID (`410 DID_DEACTIVATED` or a `deactivated` flag) fails every
+  credential of that issuer with `DID_RESOLUTION_FAILED`: definitive, not "not
+  checked yet".
+
 `issuer_trust` (step 7 of the DID path): a product event is `ISSUER_NOT_TRUSTED`
 without a request (the TIR has no stages yet). Otherwise `lookupIssuer(did, vct,
 now)` asks `GET <gatewayUrl>/v1/trust-registry/issuers/<did>?vcType=<vct>` (both
-encoded) and trusts only a 200 whose `issuerDid` is `did`, `recognition` is
-`recognized`, `vcTypes` contains exactly the string `vct` (compared here; the
-gateway's soft filter is not relied on) and `now` is within `[validFrom − 60 s,
-validUntil + 60 s]` for each bound present and not null (RFC 3339 date-times).
-404, `rejected`, another type and outside the window: `ISSUER_NOT_TRUSTED`. No
-usable answer (5xx, any other status, timeout, oversized, not JSON, not the
-contract's shape, an unreadable date, another `issuerDid`):
-`TrustListUnavailableError`, so `TRUST_LIST_UNAVAILABLE`. Answers are never
-cached: a withdrawn recognition takes effect at the next check. The result has
-`trustPath: 'did'`, `issuerDid`, `issuer: null` and no `fingerprint`.
+encoded; no `atTime`: the contract does not say what the gateway does without
+it, so the time is checked here) and trusts only a 200 whose `issuerDid` is
+`did`, `recognition` is `recognized`, `vcTypes` contains exactly the string
+`vct` (compared here; the gateway's strict filter is not relied on) and `now` is
+within `[validFrom − 60 s, validUntil + 60 s]` for each bound present and not
+null (RFC 3339 date-times). `recognition` has three values in 0.2.0: 404,
+`rejected`, `unrecognized` (the gateway's answer when `vcType` does not match
+exactly or the time is outside the recognition window; ADR-0020 decision 11),
+another type and outside the window are `ISSUER_NOT_TRUSTED`. No usable answer
+(5xx, 429, any other status, timeout, oversized, not JSON, not the contract's
+shape, a `recognition` outside those three values, an unreadable date, another
+`issuerDid`): `TrustListUnavailableError`, so `TRUST_LIST_UNAVAILABLE`. Answers
+are never cached: a withdrawn recognition takes effect at the next check. The
+result has `trustPath: 'did'`, `issuerDid`, `issuerDisplayName`, `issuer: null`
+and no `fingerprint`.
+
+Issuer display name (ADR-0020 decision 13): the TIR record's `displayName`,
+written on chain by the recognising body (an accreditor appointed by the Root
+Authority, or the Root Authority itself), is `issuerDisplayName` of the
+verified credential. It comes only with an answer that passed every check above
+for this credential's type (`trusted: true`), and never from the credential or
+the issuer's metadata. Trusting it adds no assumption to the existing one: the
+name arrives in the same answer as the recognition, so whoever could forge the
+name could forge the recognition (the gateway is trusted configuration).
+`sanitizeIssuerDisplayName(value)` (`@identra/sdk-core` and
+`@identra/sdk-core/text`, the one rule every package uses; `verify` applies it
+again to whatever a `DidTrustRegistry` returns) gives the name, or null when
+there is no usable one: not a string; after NFC normalisation, containing
+anywhere (also at an end that trimming would remove) a control character
+(U+0000–001F, U+007F–009F), a bidirectional control (U+202A–202E, U+2066–2069,
+U+200E, U+200F, U+061C) or a zero-width character (U+200B–200D, U+2060,
+U+FEFF); or, trimmed, not 1–120 code points long
+(`ISSUER_DISPLAY_NAME_MAX_LENGTH`). A missing or unusable name never fails a
+check: interfaces show the DID alone. Names on CertNet are not unique and any
+active recognising body can write one, so the name never replaces the DID: where
+identity matters (consent screen, credential details, the verifier's result) the
+full DID is shown beside it, with a line saying the name was written by the
+recognising body on CertNet. `accreditingBody` is not shown yet.
 
 Status (step 8 of the DID path): still a Token Status List served by the issuer.
 
@@ -1427,35 +1498,46 @@ Above core (details in sections 7, 8 and 9):
   `kid`, keeps its https identifier and `<issuerUri>/status/<n>`, and publishes
   `identra_issuer_did` in its metadata; the status list service signs a DID issuer's
   lists with its DID key; the verifier takes `verification.dpki` and its session
-  result says `trustPath` with `issuer` (x509) or `issuerDid` (did).
+  result says `trustPath` with `issuer` (x509) or `issuerDid` and
+  `issuerDisplayName` (did).
 - `sdk-app`: `createWallet({ dpki })`; receipt binds a DID credential to the
   metadata's `identra_issuer_did` (at most 128 characters) and its status list to
   `<credential_issuer>/status/<n>`, compared on the decoded payload before any request;
   an unresolvable DID is never stored (retryable `NETWORK_ERROR`); records and views
-  carry `trustPath` and `issuerDid`.
+  carry `trustPath` and `issuerDid`, and DID-path views `issuerDisplayName` from a
+  check made in that call (never stored; null when CertNet cannot be reached; section 8).
 - `sdk-client`: parses both result shapes, knows `did_resolution` and
   `DID_RESOLUTION_UNAVAILABLE` (`DID_PRESENTATION_CHECK_IDS`) and rejects a DID result
-  with a name, without a `did:certnet` `issuerDid`, or with the other path's step 3.
+  with an X.509 `issuer`, without a `did:certnet` `issuerDid`, with an
+  `issuerDisplayName` that is neither null nor exactly what
+  `sanitizeIssuerDisplayName` gives (absent reads as null), or with the other
+  path's step 3; an X.509 result or a failure with `issuerDisplayName` is malformed.
 
 Known limitations:
 
-- Gateway answers (25/11) are unsigned and carry no proof from the chain, so the
-  gateway URL is trusted configuration: whoever controls the gateway a verifier
-  points to, or breaks TLS to it, can return any key and any recognition and so
-  impersonate every DID issuer for that verifier. The X.509 path does not have
-  this weakness (signed trust list, pinned roots).
-- One DID key signs both credentials and status lists: CertNet accepts one
-  verification method at DID creation and cannot add one yet (the X.509 path
-  separates the two certificates, ADR-0015 §6).
-- No key rotation: without `versionTime`, credentials signed with a key the DID
-  no longer has stop verifying once it changes.
+- Gateway answers are unsigned and their chain proof is not checked (0.2.0 has
+  `chain.blockHeight` and, on `?prove=true`, a Merkle proof; ADR-0020 decision 15),
+  so the gateway URL is trusted configuration: whoever controls the gateway a
+  verifier points to, or breaks TLS to it, can return any key, any recognition and
+  any display name and so impersonate every DID issuer for that verifier. The
+  X.509 path does not have this weakness (signed trust list, pinned roots).
+- One DID key signs both credentials and status lists: CertNet 0.2.0 allows
+  several keys per DID, but a DID document has no relation that separates "signs
+  status lists" from "signs credentials" (any `assertionMethod` key may sign
+  either), so separate keys would add nothing yet (the X.509 path separates the
+  two certificates, ADR-0015 §6).
+- Removing a key means reissuing what it signed: there is no historic resolution
+  (decision 12 above). Revisit once there is a trustworthy signing time (for
+  example an `x/credstatus` entry created at issuance).
 - The status URL is not bound to the DID: a CertNet DID document has no `service`
   yet, so a DID issuer chooses any URL of the form above, and the list is trusted
   only for being signed by the issuer's DID key.
-- No issuer display name on the DID path until the TIR has a name field written
-  by the recognising body; interfaces show the shortened DID.
-- On localnet 25/11 anyone can write the TIR, so "recognised" on this path means
-  something only in test environments until CertNet has write permissions.
+- Display names are not unique: two DID issuers may carry the same
+  `displayName`, which is why the DID is always shown with it.
+- Write permissions on the TIR are enforced on chain from 0.2.0 (the Root
+  Authority appoints accreditors, an active accreditor writes issuers), so
+  "recognised" means "written by an accreditor the Root Authority appointed"; who
+  the production Root Authority is remains to be decided.
 - The gateway learns which issuers a verifier checks (by DID, not by credential).
 - The status URI rule is a string rule: it cannot stop a public name that
   resolves to a private address (`10.0.0.1.nip.io`, a rebinding DNS name). The

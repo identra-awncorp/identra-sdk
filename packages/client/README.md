@@ -31,8 +31,11 @@ const final = await client.watchSession(created.id, {
   (`PRESENTATION_CHECK_IDS`, or `DID_PRESENTATION_CHECK_IDS` with `did_resolution` in place of
   `certificate_chain`), passed, and string claims, with `trustPath: 'x509'` and an `issuer`
   `{ maToChuc, ten }` (a result without `trustPath` reads as `x509`), or `trustPath: 'did'` and an
-  `issuerDid` that is a `did:certnet` DID, with no `issuer` (ADR-0020: that path has no name; show the
-  shortened DID); a failure has none of these. Text with any character of `UNSAFE_DISPLAY_TEXT` (controls,
+  `issuerDid` that is a `did:certnet` DID, no `issuer`, and `issuerDisplayName`: the name the
+  recognising body wrote for that DID in the CertNet trust registry, exactly as `sanitizeIssuerDisplayName`
+  of `@identra/sdk-core/text` gives it, or null (absent reads as null; ADR-0020 decision 13). Show the
+  name as the main line together with the full DID and a note that the name was written on CertNet by
+  the recognising body (names are not unique); with null show the DID alone. A failure has none of these. Text with any character of `UNSAFE_DISPLAY_TEXT` (controls,
   bidirectional marks, overrides and isolates, zero-width characters, line and paragraph separators, the
   BOM, the soft hyphen, tag characters) is rejected. Errors carry `kind`, `status`, the section 2 `code` and `retryAfterSeconds`; messages never
   carry response text.
