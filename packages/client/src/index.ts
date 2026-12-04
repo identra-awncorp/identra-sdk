@@ -2,7 +2,7 @@
 // Every response is validated before use; error messages never carry response text or claims.
 // Time decisions (expiry) use the server's clock: each response carries `serverTime` (section 2).
 import type { Check, CheckId, ErrorCode } from '@identra/sdk-core';
-import { UNSAFE_DISPLAY_TEXT } from '@identra/sdk-core/text';
+import { sanitizeIssuerDisplayName, UNSAFE_DISPLAY_TEXT } from '@identra/sdk-core/text';
 
 export type { Check, CheckId, ErrorCode };
 
@@ -17,14 +17,21 @@ export interface SessionResult {
   claims?: Record<string, ClaimValue>;
   /**
    * Present only when `ok`: how the issuer was recognised (ADR-0020). `x509`: through its certificate
-   * and the trust list, with `issuer`. `did`: through CertNet, with `issuerDid` and no name.
+   * and the trust list, with `issuer`. `did`: through CertNet, with `issuerDid` and `issuerDisplayName`.
    * A server that does not send it is read as `x509`.
    */
   trustPath?: 'x509' | 'did';
   /** Present only when `ok` on the X.509 path. */
   issuer?: SessionIssuer;
-  /** Present only when `ok` on the DID path: the issuer's `did:certnet` DID (show it shortened; there is no name). */
+  /** Present only when `ok` on the DID path: the issuer's `did:certnet` DID. */
   issuerDid?: string;
+  /**
+   * Present only when `ok` on the DID path: the name the recognising body wrote for `issuerDid` in
+   * the CertNet trust registry (ADR-0020 decision 13), or null when there is none (a server that does
+   * not send it reads as null). Show it as the main line WITH the full DID and a note that the name
+   * was written by the recognising body on CertNet; names are not unique. With null show the DID.
+   */
+  issuerDisplayName?: string | null;
   verifiedAt: string;
 }
 export interface VerificationSession {
@@ -227,7 +234,7 @@ function parseClaims(raw: unknown): Record<string, ClaimValue> {
 
 function parseResult(raw: unknown): SessionResult {
   if (!isObj(raw)) malformed('result');
-  const { ok, checks, claims, trustPath, issuer, issuerDid, verifiedAt } = raw;
+  const { ok, checks, claims, trustPath, issuer, issuerDid, issuerDisplayName, verifiedAt } = raw;
   if (typeof ok !== 'boolean') malformed('result.ok');
   if (!Array.isArray(checks) || checks.length === 0 || checks.length > 32) malformed('result.checks');
   const parsed = checks.map((c, i) => parseCheck(c, `result.checks[${i}]`));
@@ -241,6 +248,7 @@ function parseResult(raw: unknown): SessionResult {
     if (has(raw, 'issuer')) malformed('result.issuer');
     if (has(raw, 'trustPath')) malformed('result.trustPath');
     if (has(raw, 'issuerDid')) malformed('result.issuerDid');
+    if (has(raw, 'issuerDisplayName')) malformed('result.issuerDisplayName');
     return { ok, checks: parsed, verifiedAt };
   }
 
@@ -252,12 +260,16 @@ function parseResult(raw: unknown): SessionResult {
   // One path's checks only: a result cannot be recognised both ways.
   if (parsed.some((c) => c.id === (did ? 'certificate_chain' : 'did_resolution'))) malformed('result.checks');
   if (did) {
-    // The DID path has no name, so a result naming the issuer is not one the server sends.
+    // A DID issuer has no trust-list entry: a result giving it one is not one the server sends.
     if (has(raw, 'issuer')) malformed('result.issuer');
     if (typeof issuerDid !== 'string' || !CERTNET_DID.test(issuerDid)) malformed('result.issuerDid');
-    return { ok, checks: parsed, claims: parseClaims(claims), trustPath: 'did', issuerDid, verifiedAt };
+    // The server sends the name already sanitised; anything the same rule would change is refused.
+    const name = issuerDisplayName ?? null;
+    if (name !== null && sanitizeIssuerDisplayName(name) !== name) malformed('result.issuerDisplayName');
+    return { ok, checks: parsed, claims: parseClaims(claims), trustPath: 'did', issuerDid, issuerDisplayName: name as string | null, verifiedAt };
   }
   if (has(raw, 'issuerDid')) malformed('result.issuerDid');
+  if (has(raw, 'issuerDisplayName')) malformed('result.issuerDisplayName');
   if (!isObj(issuer) || typeof issuer['maToChuc'] !== 'string' || !ORG_ID.test(issuer['maToChuc']) || !isText(issuer['ten'], 500)) {
     malformed('result.issuer');
   }

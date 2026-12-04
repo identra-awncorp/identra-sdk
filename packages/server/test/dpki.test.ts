@@ -296,20 +296,29 @@ describe('verifier with the DID path', () => {
     return { gateway, verifier, open, presentOnce, diplomaOf, statusService, status };
   }
 
-  test('accepts a DID-issued presentation and reports trustPath did, the issuer DID and no name', async () => {
+  test('accepts a DID-issued presentation and reports trustPath did, the issuer DID and its trust registry name', async () => {
     const w = await verifierWorld();
     assert.match(w.verifier.clientId, /^x509_hash:/, 'the verifier itself is still identified by X.509');
     const { outcome, session } = await w.presentOnce();
     assert.deepEqual(outcome, { sessionId: session!.id, final: true, ok: true });
     const result = session!.result!;
     assert.equal(session!.status, 'verified');
-    assert.deepEqual([result.trustPath, result.issuerDid, 'issuer' in result], ['did', DID, false]);
+    assert.deepEqual([result.trustPath, result.issuerDid, result.issuerDisplayName, 'issuer' in result], ['did', DID, 'Trường DID Mẫu (TEST)', false]);
     assert.deepEqual(result.claims, { ho_ten: DIPLOMA.ho_ten, nganh: DIPLOMA.nganh });
     assert.deepEqual(result.checks.map((c) => c.id), ['structure', 'algorithm', 'did_resolution', 'signature', 'validity_time', 'credential_type', 'issuer_trust', 'status', 'holder_binding', 'query']);
     // Revoked by its issuer: the DID-signed list says so.
     await w.statusService.setStatus('truong-did', 1, w.status.idx, 'revoked');
     const revoked = (await w.presentOnce()).session!.result!;
-    assert.deepEqual([revoked.ok, revoked.checks.find((c) => c.id === 'status')?.code, 'issuerDid' in revoked], [false, 'REVOKED', false]);
+    assert.deepEqual([revoked.ok, revoked.checks.find((c) => c.id === 'status')?.code, 'issuerDid' in revoked, 'issuerDisplayName' in revoked], [false, 'REVOKED', false, false]);
+  });
+
+  test('the registry name is sanitised, and null (never a failure) when absent or unusable', async () => {
+    const w = await verifierWorld();
+    for (const [displayName, expected] of [['  Trường DID Mẫu  ', 'Trường DID Mẫu'], [undefined, null], ['Trường‮', null], [42, null]] as const) {
+      w.gateway.state.displayName = displayName;
+      const { session } = await w.presentOnce();
+      assert.deepEqual([session!.status, session!.result!.issuerDisplayName], ['verified', expected], String(displayName));
+    }
   });
 
   test('without dpki a DID-issued presentation is refused (DID_RESOLUTION_FAILED) and never finalises the session', async () => {
@@ -362,13 +371,15 @@ describe('verifier with the DID path', () => {
     assert.equal(await s.send(), null, 'final: the genuine response comes too late');
   });
 
-  test('issuer rejected by the trust registry fails at issuer_trust', async () => {
+  test('issuer rejected or unrecognized by the trust registry fails at issuer_trust (final, 400), with no name', async () => {
     const w = await verifierWorld();
-    w.gateway.state.recognition = 'rejected';
-    const { outcome, session } = await w.presentOnce();
-    assert.deepEqual([outcome.final, outcome.ok, outcome.code], [true, false, 'ISSUER_NOT_TRUSTED']);
-    const r = session!.result!;
-    assert.deepEqual([r.ok, r.checks.find((c) => c.id === 'issuer_trust')?.code, 'trustPath' in r, 'issuerDid' in r, 'claims' in r], [false, 'ISSUER_NOT_TRUSTED', false, false, false]);
+    for (const recognition of ['rejected', 'unrecognized']) {
+      w.gateway.state.recognition = recognition;
+      const { outcome, session } = await w.presentOnce();
+      assert.deepEqual([outcome.final, outcome.ok, outcome.code], [true, false, 'ISSUER_NOT_TRUSTED'], recognition);
+      const r = session!.result!;
+      assert.deepEqual([r.ok, r.checks.find((c) => c.id === 'issuer_trust')?.code, 'trustPath' in r, 'issuerDid' in r, 'issuerDisplayName' in r, 'claims' in r], [false, 'ISSUER_NOT_TRUSTED', false, false, false, false], recognition);
+    }
     w.gateway.state.recognition = 'recognized';
     w.gateway.state.vcTypes = ['https://identra.awncorp.vn/vct/other/v1'];
     assert.equal((await w.presentOnce()).outcome.code, 'ISSUER_NOT_TRUSTED', 'recognised for another type only');

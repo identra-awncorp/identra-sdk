@@ -33,8 +33,14 @@ export interface SessionResult {
   trustPath?: 'x509' | 'did';
   /** Only when ok on the X.509 path: the trust-list entry. */
   issuer?: { maToChuc: string; ten: string };
-  /** Only when ok on the DID path: the issuer's did:certnet DID; this path has no display name. */
+  /** Only when ok on the DID path: the issuer's did:certnet DID. */
   issuerDid?: string;
+  /**
+   * Only when ok on the DID path, beside `issuerDid`: the name the recognising body wrote in the
+   * CertNet trust registry (sanitised, ADR-0020 decision 13), or null when it gave no usable name.
+   * Show it with the DID, never instead of it.
+   */
+  issuerDisplayName?: string | null;
   verifiedAt: string;
 }
 
@@ -186,7 +192,9 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     }
     const kept = Object.fromEntries(names.map((n) => [n, claims[n] as string]));
     const c = r.credential!;
-    const issuer = c.trustPath === 'did' ? { trustPath: 'did' as const, issuerDid: c.issuerDid } : { trustPath: 'x509' as const, issuer: { ...c.issuer! } };
+    const issuer = c.trustPath === 'did'
+      ? { trustPath: 'did' as const, issuerDid: c.issuerDid, issuerDisplayName: c.issuerDisplayName }
+      : { trustPath: 'x509' as const, issuer: { ...c.issuer! } };
     return { ok: true, checks: [...checks(r.checks), { id: 'query', ok: true, code: null }], claims: kept, ...issuer, verifiedAt };
   }
 

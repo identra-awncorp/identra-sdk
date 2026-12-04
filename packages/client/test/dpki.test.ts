@@ -1,5 +1,6 @@
-// Session results of the DID trust path (ADR-0020): `trustPath`, `issuerDid` without a name, the
-// check id `did_resolution` and the code DID_RESOLUTION_UNAVAILABLE; every malformed variant rejected.
+// Session results of the DID trust path (ADR-0020): `trustPath`, `issuerDid` with its trust registry
+// name `issuerDisplayName` (decision 13), the check id `did_resolution` and the code
+// DID_RESOLUTION_UNAVAILABLE; every malformed variant rejected.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createVerifierClient, DID_PRESENTATION_CHECK_IDS, PRESENTATION_CHECK_IDS, VerifierClientError } from '@identra/sdk-client';
@@ -22,8 +23,12 @@ test('the DID path checks list did_resolution where the X.509 path lists certifi
   assert.deepEqual(DID_PRESENTATION_CHECK_IDS.map((id) => (id === 'did_resolution' ? 'certificate_chain' : id)), [...PRESENTATION_CHECK_IDS]);
 });
 
-test('results of both paths parse: did with issuerDid and no name, x509 with the trust-list issuer; a result without trustPath reads as x509', async () => {
-  assert.deepEqual((await get(session('verified', didResult))).result, { ok: true, checks: didChecks, claims, trustPath: 'did', issuerDid: DID, verifiedAt: didResult.verifiedAt });
+test('results of both paths parse: did with issuerDid and its name (null when absent), x509 with the trust-list issuer; a result without trustPath reads as x509', async () => {
+  const parsedDid = { ok: true, checks: didChecks, claims, trustPath: 'did', issuerDid: DID, issuerDisplayName: null, verifiedAt: didResult.verifiedAt };
+  assert.deepEqual((await get(session('verified', didResult))).result, parsedDid, 'a server that sends no name');
+  assert.deepEqual((await get(session('verified', { ...didResult, issuerDisplayName: null }))).result, parsedDid);
+  const NAME = 'Trường Đại học DID Mẫu — 東京 (TEST)';
+  assert.deepEqual((await get(session('verified', { ...didResult, issuerDisplayName: NAME }))).result, { ...parsedDid, issuerDisplayName: NAME });
   assert.deepEqual((await get(session('verified', x509Result))).result, x509Result);
   const { trustPath, ...legacy } = x509Result;
   void trustPath;
@@ -58,6 +63,11 @@ test('malformed DID-path results are rejected, naming only the field', async () 
     [withDid({ issuerDid: `${DID}\n` }), 'result.issuerDid'],
     [withDid({ issuerDid: 42 }), 'result.issuerDid'],
     [withDid({ trustPath: 'dpki' }), 'result.trustPath'],
+    // The name exactly as sanitizeIssuerDisplayName gives it, or null; anything else is not what the server sends.
+    ...([42, true, {}, [LEAK], '', ' ', ` ${LEAK}`, `${LEAK} `, `${LEAK}‮x`, `${LEAK}​`, `${LEAK}\n`, 'x'.repeat(121), 'Trường'] as unknown[])
+      .map((issuerDisplayName): [unknown, string] => [withDid({ issuerDisplayName }), 'result.issuerDisplayName']),
+    [session('verified', { ...x509Result, issuerDisplayName: 'Trường Mẫu' }), 'result.issuerDisplayName'],
+    [session('verified', { ...x509Result, issuerDisplayName: null }), 'result.issuerDisplayName'],
     [withDid({ trustPath: null }), 'result.trustPath'],
     // Each path lists its own step 3, and only that one.
     [withDid({ checks: x509Checks }), 'result.checks'],
@@ -71,6 +81,8 @@ test('malformed DID-path results are rejected, naming only the field', async () 
     // A failure names no path and no issuer.
     [session('failed', { ...failed, trustPath: 'did' }), 'result.trustPath'],
     [session('failed', { ...failed, issuerDid: DID }), 'result.issuerDid'],
+    [session('failed', { ...failed, issuerDisplayName: 'Trường DID' }), 'result.issuerDisplayName'],
+    [session('failed', { ...failed, issuerDisplayName: null }), 'result.issuerDisplayName'],
   ];
   for (const [body, path] of cases) {
     const err = await get(body).then(() => assert.fail(`accepted a result with a bad ${path}: ${JSON.stringify(body)}`), (e: unknown) => e);
