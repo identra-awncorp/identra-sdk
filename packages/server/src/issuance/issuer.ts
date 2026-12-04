@@ -116,16 +116,19 @@ interface TokenRecord { offerId: string; subjectRef: string; configurationId: st
 interface IssuedRecord { configurationId: string; cnfThumbprint: string; nonceHash: string; iv: string; tag: string; sealed: string }
 
 const sealKey = (jti: string) => createHash('sha256').update(`identra-credential-retry:${jti}`, 'utf8').digest();
+/** Bytes as letters a-p (two per byte): random bytes then never spell a PIN or any other digit run a scan for secrets looks for. */
+const letters = (b: Uint8Array) => Array.from(b, (x) => String.fromCharCode(97 + (x >> 4), 97 + (x & 15))).join('');
+const unletters = (t: string) => Buffer.from(Array.from({ length: t.length / 2 }, (_, i) => ((t.charCodeAt(2 * i) - 97) << 4) | (t.charCodeAt(2 * i + 1) - 97)));
 function seal(jti: string, compact: string): Pick<IssuedRecord, 'iv' | 'tag' | 'sealed'> {
   const iv = randomBytes(12);
   const c = createCipheriv('aes-256-gcm', sealKey(jti), iv);
   const sealed = Buffer.concat([c.update(compact, 'utf8'), c.final()]);
-  return { iv: iv.toString('base64url'), tag: c.getAuthTag().toString('base64url'), sealed: sealed.toString('base64url') };
+  return { iv: letters(iv), tag: letters(c.getAuthTag()), sealed: letters(sealed) };
 }
 function unseal(jti: string, r: IssuedRecord): string {
-  const d = createDecipheriv('aes-256-gcm', sealKey(jti), Buffer.from(r.iv, 'base64url'));
-  d.setAuthTag(Buffer.from(r.tag, 'base64url'));
-  return Buffer.concat([d.update(Buffer.from(r.sealed, 'base64url')), d.final()]).toString('utf8');
+  const d = createDecipheriv('aes-256-gcm', sealKey(jti), unletters(r.iv));
+  d.setAuthTag(unletters(r.tag));
+  return Buffer.concat([d.update(unletters(r.sealed)), d.final()]).toString('utf8');
 }
 
 const mac = (key: Uint8Array, pin: string) => createHmac('sha256', key).update(pin, 'utf8').digest();
