@@ -9,6 +9,7 @@ import type {
 import { normalizeEcPublicJwk } from '../jwk.js';
 import { checkJwsAlgorithm, verifyJws } from '../jws.js';
 import { ErrorCodes, TrustListUnavailableError, type Check, type CheckId, type ErrorCode, type VerificationResult } from '../results.js';
+import { sanitizeIssuerDisplayName } from '../text.js';
 import type { ParsedCertificate } from '../x509/parse.js';
 import { disclosureSegments, jsonDepthExceeds, MAX_JSON_DEPTH, parseSdJwt, sdShapeProblem, type ParsedSdJwt } from './compact.js';
 import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, SD_JWT_LIMITS, VCT } from './credential-types.js';
@@ -60,7 +61,14 @@ export type VerifiedCredential = VerifiedCredentialFields &
         trustPath: 'did';
         /** The issuer's DID (= `iss`). */
         issuerDid: string;
-        /** No display name on the DID path (ADR-0020 section 1). */
+        /**
+         * The name the recognising body wrote for this DID in the CertNet trust registry
+         * (sanitizeIssuerDisplayName, ADR-0020 decision 13): only when the issuer_trust check passed
+         * for this credential's type and the answer had a usable name; else null. Show it with the
+         * DID, never instead of it. Never taken from the credential or the issuer's metadata.
+         */
+        issuerDisplayName: string | null;
+        /** The X.509 trust-list entry, which a DID issuer never has. */
         issuer: null;
       }
   );
@@ -149,8 +157,8 @@ async function resolveIssuerKey(o: VerifyCredentialOptions, kid: unknown, iss: s
   return { did: parts.did, publicJwk: key.publicJwk };
 }
 
-/** Step 7 on the DID path (ADR-0020 section 5); no display name exists on this path. */
-async function checkDidIssuerTrust(o: VerifyCredentialOptions, did: string, p: Record<string, unknown>): Promise<void> {
+/** Step 7 on the DID path (ADR-0020 decisions 5 and 11); the trusted answer's display name (decision 13), or null. */
+async function checkDidIssuerTrust(o: VerifyCredentialOptions, did: string, p: Record<string, unknown>): Promise<string | null> {
   const untrusted = (detail: string) => new Failure(ErrorCodes.ISSUER_NOT_TRUSTED, detail);
   if (p['vct'] === VCT.productEvent) throw untrusted('product events have no DID trust path');
   let answer: Awaited<ReturnType<DidTrustRegistry['lookupIssuer']>>;
@@ -161,6 +169,7 @@ async function checkDidIssuerTrust(o: VerifyCredentialOptions, did: string, p: R
     throw untrusted('DID trust registry failed');
   }
   if (answer?.trusted !== true) throw untrusted(`not trusted by the DID trust registry: ${String((answer as { detail?: unknown } | null)?.detail)}`);
+  return sanitizeIssuerDisplayName(answer.displayName);
 }
 
 async function checkIssuerTrust(o: VerifyCredentialOptions, fingerprint: string, leaf: ParsedCertificate, p: Record<string, unknown>): Promise<TrustEntry> {
@@ -307,8 +316,10 @@ async function verify(
     if (!options.supportedVcts.includes(p['vct'] as string)) throw new Failure(ErrorCodes.VCT_UNSUPPORTED, 'vct is not supported');
   });
   let entry: TrustEntry | undefined;
+  // Set only by a passing issuer_trust check on the DID path.
+  let issuerDisplayName: string | null = null;
   const trusted = await run('issuer_trust', async () => {
-    if (issuerDid !== undefined) await checkDidIssuerTrust(options, issuerDid, p);
+    if (issuerDid !== undefined) issuerDisplayName = await checkDidIssuerTrust(options, issuerDid, p);
     else entry = await checkIssuerTrust(options, fingerprint!, leaf!, p);
   });
   // No status request on behalf of an untrusted issuer, nor for a credential of an unsupported type.
@@ -331,7 +342,7 @@ async function verify(
 
   const fields = { vct: p['vct'] as string, iss: p['iss'] as string, iat: p['iat'] as number };
   const credential: VerifiedCredential = issuerDid !== undefined
-    ? { trustPath: 'did', ...fields, issuerDid, issuer: null }
+    ? { trustPath: 'did', ...fields, issuerDid, issuerDisplayName, issuer: null }
     : { trustPath: 'x509', ...fields, fingerprint: fingerprint!, issuer: entry ? { maToChuc: entry.maToChuc, ten: entry.ten } : null };
   if (isTime(p['nbf'])) credential.nbf = p['nbf'];
   if (isTime(p['exp'])) credential.exp = p['exp'];

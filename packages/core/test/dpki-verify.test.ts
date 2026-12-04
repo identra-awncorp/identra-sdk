@@ -14,7 +14,7 @@ import {
   AUD, check, codes, craft, DIPLOMA, fakeStatus, fakeTrust, holderKey, ISS, issuerContext, NONCE, rawJws, STATUS, validator, verifyOptions, visiblePayload,
 } from './helpers/sdjwt.js';
 import {
-  DID, DID_STATUS, didBody, didIssuerContext, didSigner, didStatusToken, didUrl, dpkiWorld, ED25519_JWK, issuerSigner, json, KID, OTHER_DID, tirBody, tirUrl,
+  DID, DID_STATUS, didBody, didIssuerContext, didSigner, didStatusToken, didUrl, DISPLAY_NAME, dpkiWorld, ED25519_JWK, issuerSigner, json, KID, OTHER_DID, tirBody, tirUrl,
 } from './helpers/dpki.js';
 
 const holder = await holderKey();
@@ -108,10 +108,15 @@ describe('did_resolution: the gateway answer', () => {
     const w = await dpkiWorld({ routes: { [didUrl(DID)]: route as never } });
     return verifyStoredCredential(compact ?? stored, w.options);
   };
-  test('DID not found (404), refused (422), deactivated (410 or metadata) are DID_RESOLUTION_FAILED', async () => {
-    for (const route of [{ status: 404, body: '' }, { status: 422, body: '' }, { status: 410, body: '' }, json(didBody({ metadata: { deactivated: true } }))]) {
-      expect(await withDid(route), 'did_resolution', ErrorCodes.DID_RESOLUTION_FAILED);
+  test('DID not found (404), refused (422), deactivated (410, metadata or document flag), a non-boolean flag: DID_RESOLUTION_FAILED, definitive, not "unavailable"', async () => {
+    for (const route of [
+      { status: 404, body: '' }, { status: 422, body: '' }, { status: 410, body: '{"code":"DID_DEACTIVATED","message":"x"}' },
+      json(didBody({ metadata: { deactivated: true } })), json(didBody({ document: { deactivated: true } })),
+      json(didBody({ document: { deactivated: 'true' } })), json(didBody({ metadata: { deactivated: 1 } })),
+    ]) {
+      assert.deepEqual(codes(await withDid(route)), GATED_FAIL(ErrorCodes.DID_RESOLUTION_FAILED), JSON.stringify(route));
     }
+    assert.equal((await withDid(json(didBody({ metadata: { deactivated: false, versionId: 3 }, document: { deactivated: false } })))).ok, true, 'both flags false');
   });
   test('document.id of another DID, a method controlled by another DID or with a foreign id: DID_RESOLUTION_FAILED', async () => {
     const vm = didBody().document.verificationMethod[0]!;
@@ -129,8 +134,8 @@ describe('did_resolution: the gateway answer', () => {
     expect(await verifyStoredCredential(stored, { ...w.options, dpki: { ...w.options.dpki!, resolver } }), 'did_resolution', ErrorCodes.DID_RESOLUTION_FAILED);
     assert.equal(check(await verifyStoredCredential(stored, { ...w.options, dpki: { ...w.options.dpki!, resolver: { resolve: async () => live } } }), 'did_resolution').ok, true, 'the same document, active');
   });
-  test('gateway 503, timeout, oversized, non-JSON: DID_RESOLUTION_UNAVAILABLE', async () => {
-    for (const route of [{ status: 503, body: '' }, new Error('timeout after 5000 ms'), ok(JSON.stringify({ ...didBody(), pad: 'a'.repeat(70_000) })), ok('<html>')]) {
+  test('gateway 503, 429, timeout, oversized, non-JSON: DID_RESOLUTION_UNAVAILABLE', async () => {
+    for (const route of [{ status: 503, body: '' }, { status: 429, body: '' }, new Error('timeout after 5000 ms'), ok(JSON.stringify({ ...didBody(), pad: 'a'.repeat(70_000) })), ok('<html>')]) {
       const r = await withDid(route);
       assert.deepEqual(codes(r), GATED_FAIL(ErrorCodes.DID_RESOLUTION_UNAVAILABLE));
     }
@@ -163,16 +168,24 @@ describe('issuer_trust on the DID path', () => {
     for (const route of [
       json(tirBody({ recognition: 'rejected', reason: 'withdrawn' })), { status: 404, body: '' }, json(tirBody({ vcTypes: ['UniversityDegreeCredential'] })),
       json(tirBody({ validFrom: at(3600) })), json(tirBody({ validUntil: at(-3600) })),
+      // ADR-0020 decision 11: the gateway's "not for this type or this time".
+      json(tirBody({ recognition: 'unrecognized' })), json(tirBody({ recognition: 'unrecognized', reason: null, vcTypes: [VCT.diploma] })),
     ]) {
       const { r, w } = await withTir(route);
       expect(r, 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
       assert.equal(check(r, 'status').code, ErrorCodes.SKIPPED);
       assert.equal(w.callsTo(DID_STATUS.uri), 0);
+      assert.equal(r.credential?.trustPath === 'did' && r.credential.issuerDisplayName, null, 'no name without recognition');
     }
   });
-  test('an answer about another DID, 503, timeout: TRUST_LIST_UNAVAILABLE', async () => {
-    for (const route of [json(tirBody({ issuerDid: OTHER_DID })), { status: 503, body: '' }, new Error('timeout after 5000 ms')]) {
-      expect((await withTir(route)).r, 'issuer_trust', ErrorCodes.TRUST_LIST_UNAVAILABLE);
+  test('an answer about another DID, a recognition outside the contract, 503, 429, timeout: TRUST_LIST_UNAVAILABLE, never a name', async () => {
+    for (const route of [
+      json(tirBody({ issuerDid: OTHER_DID })), json(tirBody({ recognition: 'pending' })), json(tirBody({ recognition: 'Unrecognized' })),
+      { status: 503, body: '' }, { status: 429, body: '' }, new Error('timeout after 5000 ms'),
+    ]) {
+      const { r } = await withTir(route);
+      expect(r, 'issuer_trust', ErrorCodes.TRUST_LIST_UNAVAILABLE);
+      assert.equal(r.credential?.trustPath === 'did' && r.credential.issuerDisplayName, null);
     }
   });
   test('an oversized or non-JSON answer: TRUST_LIST_UNAVAILABLE, no claims, no status request', async () => {
@@ -200,6 +213,96 @@ describe('issuer_trust on the DID path', () => {
     const r = await verifyStoredCredential(await crafted({ payload: { ...didPayload({ vct: VCT.productEvent }), ...event } }), w.options);
     expect(r, 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
     assert.equal(w.callsTo(tirUrl(DID, VCT.productEvent)), 0);
+  });
+});
+
+describe('the issuer display name on the DID path (ADR-0020 decision 13)', () => {
+  const nameOf = (r: CredentialVerificationResult) => (r.credential?.trustPath === 'did' ? r.credential.issuerDisplayName : 'not a DID result');
+  const withRegistry = async (lookupIssuer: () => Promise<unknown>, compact = stored) => {
+    const w = await dpkiWorld();
+    return verifyStoredCredential(compact, { ...w.options, dpki: { ...w.options.dpki!, trustRegistry: { lookupIssuer } as never } });
+  };
+  test('given with a passing issuer_trust check, beside the DID, whatever later checks say', async () => {
+    const revoked = await verifyStoredCredential(stored, (await dpkiWorld({ routes: { [DID_STATUS.uri]: ok(await didStatusToken({ [DID_STATUS.idx]: 1 })) } })).options);
+    expect(revoked, 'status', ErrorCodes.REVOKED);
+    assert.deepEqual([check(revoked, 'issuer_trust').ok, nameOf(revoked), revoked.credential?.trustPath === 'did' && revoked.credential.issuerDid], [true, DISPLAY_NAME, DID]);
+  });
+  test('missing or unusable in a trusted answer: null, and the credential still verifies', async () => {
+    for (const displayName of [undefined, null, 7, '', 'Trường‮ gnỜ', 'x'.repeat(121), 'Trường\n']) {
+      const w = await dpkiWorld({ routes: { [tirUrl(DID)]: json(tirBody({ displayName })) } });
+      const r = await verifyStoredCredential(stored, w.options);
+      assert.deepEqual([r.ok, nameOf(r)], [true, null], JSON.stringify(displayName));
+    }
+  });
+  test('a registry of its own: the name passes the same sanitiser in verify, and only with trusted === true', async () => {
+    assert.equal(nameOf(await withRegistry(async () => ({ trusted: true, displayName: ` ${DISPLAY_NAME}　` }))), DISPLAY_NAME);
+    assert.equal(nameOf(await withRegistry(async () => ({ trusted: true, displayName: 'A‪B' }))), null);
+    assert.equal(nameOf(await withRegistry(async () => ({ trusted: true }))), null);
+    for (const answer of [{ trusted: false, detail: 'x', displayName: 'X' }, { trusted: 'yes', displayName: 'X' }, { displayName: 'X' }]) {
+      const r = await withRegistry(async () => answer);
+      expect(r, 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
+      assert.equal(nameOf(r), null, JSON.stringify(answer));
+    }
+  });
+  test('never from the credential: a payload naming its issuer gives nothing when the registry has no name', async () => {
+    const w = await dpkiWorld({ routes: { [tirUrl(DID)]: json(tirBody({ displayName: undefined })) } });
+    const self = await crafted({ payload: didPayload({ displayName: 'Bộ Giáo dục', issuer_name: 'Bộ Giáo dục', issuerDisplayName: 'Bộ Giáo dục' }) });
+    const r = await verifyStoredCredential(self, w.options);
+    assert.equal(check(r, 'issuer_trust').ok, true);
+    assert.equal(nameOf(r), null);
+  });
+  test('a recognition withdrawn between two checks takes the name away at once', async () => {
+    const w = await dpkiWorld();
+    assert.equal(nameOf(await verifyStoredCredential(stored, w.options)), DISPLAY_NAME);
+    w.routes[tirUrl(DID)] = json(tirBody({ recognition: 'unrecognized' }));
+    assert.equal(nameOf(await verifyStoredCredential(stored, w.options)), null);
+  });
+  test('the X.509 path is unchanged: no issuerDisplayName key', async () => {
+    const x509Diploma = await issueDiploma({ ...(await issuerContext()), iss: ISS, cnfJwk: holder.publicJwk, status: STATUS, claims: DIPLOMA });
+    const r = await verifyStoredCredential(x509Diploma, verifyOptions());
+    assert.equal(r.ok, true);
+    assert.equal('issuerDisplayName' in r.credential!, false);
+  });
+});
+
+const KEY2 = `${DID}#key-2`;
+const key2 = await didSigner(KEY2);
+const byKey2 = await diploma(key2);
+describe('several keys in one DID (ADR-0020 decision 12: the current document only)', () => {
+  const method = (id: string, publicKeyJwk: object) => ({ id, type: 'JsonWebKey2020', controller: DID, publicKeyJwk });
+  const doc = (methods: object[], assertionMethod: string[]) => json(didBody({ document: { verificationMethod: methods, authentication: assertionMethod, assertionMethod } }));
+  const run = async (route: unknown, compact: string, status?: string) =>
+    verifyStoredCredential(compact, (await dpkiWorld({ routes: { [didUrl(DID)]: route as never, ...(status ? { [DID_STATUS.uri]: ok(status) } : {}) } })).options);
+
+  test('old and new P-256 keys both listed: credentials of either verify, and so do status lists signed by either', async () => {
+    const both = doc([method(KID, issuerSigner.publicJwk), method(KEY2, key2.publicJwk)], [KID, KEY2]);
+    for (const [compact, status] of [[stored, undefined], [byKey2, undefined], [stored, await didStatusToken({}, { signer: key2 })], [byKey2, await didStatusToken()]] as const) {
+      const r = await run(both, compact, status);
+      assert.equal(r.ok, true, JSON.stringify(codes(r)));
+    }
+  });
+  test('the old key removed: what it signed fails at did_resolution with KEY_NOT_FOUND (credential) or STATUS_UNAVAILABLE (status list); the new key verifies', async () => {
+    const newOnly = doc([method(KEY2, key2.publicJwk)], [KEY2]);
+    expect(await run(newOnly, stored, await didStatusToken({}, { signer: key2 })), 'did_resolution', ErrorCodes.KEY_NOT_FOUND);
+    expect(await run(newOnly, byKey2), 'status', ErrorCodes.STATUS_UNAVAILABLE);
+    assert.equal((await run(newOnly, byKey2, await didStatusToken({}, { signer: key2 }))).ok, true);
+  });
+  test('a key present in the document but not in assertionMethod: KEY_NOT_FOUND, also when another key is in it', async () => {
+    for (const assertion of [[KID], []]) {
+      const r = await run(doc([method(KID, issuerSigner.publicJwk), method(KEY2, key2.publicJwk)], assertion), byKey2);
+      expect(r, 'did_resolution', ErrorCodes.KEY_NOT_FOUND);
+    }
+    const listedOnly = json(didBody({ document: { assertionMethod: [KID, KEY2] } }));
+    expect(await run(listedOnly, byKey2), 'did_resolution', ErrorCodes.KEY_NOT_FOUND);
+  });
+  test('a P-256 key and an Ed25519 key in one document: the document resolves, the P-256 kid verifies, the Ed25519 kid is ALG_NOT_ALLOWED', async () => {
+    const ED = `${DID}#key-ed`;
+    const mixed = doc([method(ED, ED25519_JWK), method(KID, issuerSigner.publicJwk)], [ED, KID]);
+    const r = await run(mixed, stored);
+    assert.equal(r.ok, true, JSON.stringify(codes(r)));
+    expect(await run(mixed, await crafted({ kid: ED })), 'did_resolution', ErrorCodes.ALG_NOT_ALLOWED);
+    // The status list signed with the P-256 key of that document is fine too.
+    assert.equal(check(await run(mixed, stored, await didStatusToken()), 'status').ok, true);
   });
 });
 
@@ -334,7 +437,7 @@ describe('issuance with a DID signer', () => {
 });
 
 describe('end to end on the DID path', () => {
-  test('a stored diploma verifies with trustPath did, issuerDid, no fingerprint, no issuer name, claims', async () => {
+  test('a stored diploma verifies with trustPath did, issuerDid, the registry display name, no fingerprint, no trust-list issuer, claims', async () => {
     const w = await dpkiWorld();
     const r = await verifyStoredCredential(stored, w.options);
     assert.deepEqual(codes(r), [
@@ -342,7 +445,9 @@ describe('end to end on the DID path', () => {
       ['credential_type', null], ['issuer_trust', null], ['status', null], ['holder_binding', null],
     ]);
     assert.equal(r.ok, true);
-    assert.deepEqual(r.credential, { trustPath: 'did', vct: VCT.diploma, iss: DID, issuerDid: DID, issuer: null, iat: Math.floor(NOW.getTime() / 1000), status: DID_STATUS, cnfJwk: holder.publicJwk, claims: DIPLOMA });
+    assert.deepEqual(r.credential, {
+      trustPath: 'did', vct: VCT.diploma, iss: DID, issuerDid: DID, issuerDisplayName: DISPLAY_NAME, issuer: null, iat: Math.floor(NOW.getTime() / 1000), status: DID_STATUS, cnfJwk: holder.publicJwk, claims: DIPLOMA,
+    });
     assert.equal(r.chainChecks, undefined);
     assert.equal(w.x509Trust.calls, 0, 'the X.509 trust list is never consulted');
     assert.equal(w.callsTo(didUrl(DID)), 1, 'credential and status list share one cached resolution');

@@ -174,7 +174,7 @@ describe('receiving from a DID issuer', () => {
 
     // A DID credential whose only failure is its status list: "not checked yet" only with a status URI of the DID-path form.
     const checks = [{ id: 'signature', ok: true, code: null }, { id: 'status', ok: false, code: 'STATUS_UNAVAILABLE' }] as never;
-    const listsDown = (uri: string) => onlyListsUnavailable({ checks, credential: { trustPath: 'did', vct: 'x', iss: DID, iat: 0, issuerDid: DID, issuer: null, status: { idx: 1, uri } } });
+    const listsDown = (uri: string) => onlyListsUnavailable({ checks, credential: { trustPath: 'did', vct: 'x', iss: DID, iat: 0, issuerDid: DID, issuerDisplayName: null, issuer: null, status: { idx: 1, uri } } });
     assert.equal(listsDown(statusUri), true);
     for (const uri of [`${DID}/status/1`, 'https://localhost/issuers/truong-did/status/1', 'https://127.0.0.1/s/status/1', `${DID_ISS}/status/0`]) assert.equal(listsDown(uri), false, uri);
   });

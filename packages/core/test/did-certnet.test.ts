@@ -1,14 +1,16 @@
-// The did:certnet resolver and the CertNet trust registry (ADR-0020 sections 4, 5 and 9) against a
-// scripted gateway whose answers follow the CertNet contract of 25/11 (4-openapi.yaml).
+// The did:certnet resolver and the CertNet trust registry (ADR-0020 decisions 4, 5, 9, 11-13 and 15)
+// against a scripted gateway whose answers follow the CertNet contract 0.2.0 (3-openapi-0.2.0.yaml),
+// the 0.2.0 test vectors (2-test-vectors.md) as parsing fixtures, and the display-name rule.
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
   createCertNetDidResolver, createCertNetTrustRegistry, createMappedFetch, DID_CERTNET_ERRORS, isCertNetDid, isDidStatusListUri,
-  TrustListUnavailableError, VCT, type DidResolutionResult,
+  ISSUER_DISPLAY_NAME_MAX_LENGTH, resolveDidVerificationKey, sanitizeIssuerDisplayName, TrustListUnavailableError, VCT, type DidResolutionResult,
 } from '@identra/sdk-core';
+import { sanitizeIssuerDisplayName as fromTextEntry } from '@identra/sdk-core/text';
 import { NOW } from './helpers/pki.js';
 import { fakeClock, ok, scriptedFetch, type Route } from './helpers/lists.js';
-import { DID, didBody, didUrl, GATEWAY, KID, json, OTHER_DID, tirBody, tirUrl } from './helpers/dpki.js';
+import { DID, didBody, didUrl, DISPLAY_NAME, ED25519_JWK, GATEWAY, issuerSigner, KID, json, OTHER_DID, tirBody, tirUrl } from './helpers/dpki.js';
 
 function resolverWith(routes: Record<string, Route | (() => Route)>, o: { cacheSeconds?: number; clock?: ReturnType<typeof fakeClock>; maxEntries?: number } = {}) {
   const clock = o.clock ?? fakeClock();
@@ -124,6 +126,105 @@ describe('did:certnet resolver', () => {
   });
 });
 
+describe('did:certnet resolver against contract 0.2.0', () => {
+  // 2-test-vectors.md section 1.1: the P-256 fixture of the Identra DPKI flow, as the gateway answers it.
+  const VECTOR_DID = 'did:certnet:testnet:zDnaSampleP256Issuer01';
+  const VECTOR_KID = `${VECTOR_DID}#key-1`;
+  const VECTOR_JWK = { kty: 'EC', crv: 'P-256', x: 'axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY', y: 'T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU' };
+  const vectorBody = (patch: Record<string, unknown> = {}) => ({
+    did: VECTOR_DID,
+    document: {
+      '@context': ['https://www.w3.org/ns/did/v1'], id: VECTOR_DID,
+      verificationMethod: [{ id: VECTOR_KID, type: 'JsonWebKey2020', controller: VECTOR_DID, publicKeyJwk: VECTOR_JWK }],
+      authentication: [VECTOR_KID], assertionMethod: [VECTOR_KID],
+    },
+    metadata: { created: '2026-11-13T00:00:00Z', updated: '2026-11-13T00:00:00Z', deactivated: false, versionId: 1, controllerAddress: 'certnet19rl4cm2hmr8afy4kldpxz3fka4jguq0a5dwu2p' },
+    chain: { blockHeight: 128 },
+    ...patch,
+  });
+  const testnet = (route: Route) => {
+    const s = scriptedFetch({ [`${GATEWAY}/v1/dids/${encodeURIComponent(VECTOR_DID)}`]: route });
+    return { resolver: createCertNetDidResolver({ gatewayUrl: GATEWAY, network: 'testnet', fetch: s.fetch, clock: fakeClock() }), ...s };
+  };
+
+  test('the P-256 test vector parses: its key is the assertionMethod key of key-1; one GET of the bare DID URL, no versionTime, versionId or prove', async () => {
+    const w = testnet(json(vectorBody()));
+    const r = await w.resolver.resolve(VECTOR_DID);
+    assert.equal(errorOf(r), null);
+    assert.deepEqual(r.didDocument?.verificationMethod, [{ id: VECTOR_KID, type: 'JsonWebKey2020', controller: VECTOR_DID, publicKeyJwk: VECTOR_JWK }]);
+    assert.deepEqual(r.didDocumentMetadata, { created: '2026-11-13T00:00:00Z', updated: '2026-11-13T00:00:00Z', versionId: 1, deactivated: false });
+    assert.deepEqual(await resolveDidVerificationKey(VECTOR_KID, w.resolver), { ok: true, publicJwk: VECTOR_JWK });
+    assert.deepEqual(w.calls.map((c) => c.url), [`${GATEWAY}/v1/dids/did%3Acertnet%3Atestnet%3AzDnaSampleP256Issuer01`]);
+  });
+
+  test('chain and a Merkle proof are tolerated and never used: whatever they hold, the same document', async () => {
+    const plain = (await testnet(json(vectorBody())).resolver.resolve(VECTOR_DID)).didDocument;
+    for (const patch of [
+      { proof: { height: 128, key: '00ff', ops: { ops: [{ type: 'ics23:iavl', key: 'x', data: 'y' }] } } },
+      { proof: 'not even an object', chain: { blockHeight: 'high' } },
+      { chain: undefined }, { chain: null, proof: null }, { chain: { blockHeight: -1, appHash: 'ff' } },
+    ]) {
+      const r = await testnet(json(vectorBody(patch))).resolver.resolve(VECTOR_DID);
+      assert.equal(errorOf(r), null, JSON.stringify(patch));
+      assert.deepEqual(r.didDocument, plain, JSON.stringify(patch));
+      assert.equal('proof' in r.didDocumentMetadata || 'chain' in r.didDocumentMetadata, false);
+    }
+  });
+
+  test('versionTime is refused with the decision-12 reason, before any request', async () => {
+    const w = testnet(json(vectorBody()));
+    const r = await w.resolver.resolve(VECTOR_DID, { versionTime: '2026-11-01T00:00:00Z' });
+    assert.equal(errorOf(r), DID_CERTNET_ERRORS.versionTimeNotSupported);
+    assert.match(r.didResolutionMetadata.message ?? '', /only the current DID document/);
+    assert.doesNotMatch(r.didResolutionMetadata.message ?? '', /501/);
+    assert.equal(w.calls.length, 0);
+  });
+
+  test('deactivated: 410 DID_DEACTIVATED, metadata.deactivated or document.deactivated true; a non-boolean flag in either place is a malformed answer', async () => {
+    assert.equal(errorOf(await testnet({ status: 410, body: '{"code":"DID_DEACTIVATED","message":"x"}' }).resolver.resolve(VECTOR_DID)), DID_CERTNET_ERRORS.deactivated);
+    const doc = vectorBody().document;
+    for (const body of [vectorBody({ metadata: { ...vectorBody().metadata, deactivated: true } }), vectorBody({ document: { ...doc, deactivated: true } })]) {
+      const r = await testnet(json(body)).resolver.resolve(VECTOR_DID);
+      assert.deepEqual([errorOf(r), r.didDocument], [DID_CERTNET_ERRORS.deactivated, null]);
+    }
+    for (const bad of ['true', 1, null, {}]) {
+      assert.equal(errorOf(await testnet(json(vectorBody({ document: { ...doc, deactivated: bad } }))).resolver.resolve(VECTOR_DID)), DID_CERTNET_ERRORS.invalidDidDocument, `document ${JSON.stringify(bad)}`);
+      assert.equal(errorOf(await testnet(json(vectorBody({ metadata: { deactivated: bad } }))).resolver.resolve(VECTOR_DID)), DID_CERTNET_ERRORS.invalidDidDocument, `metadata ${JSON.stringify(bad)}`);
+    }
+    assert.equal(errorOf(await testnet(json(vectorBody({ document: { ...doc, deactivated: false } }))).resolver.resolve(VECTOR_DID)), null, 'false in both');
+  });
+
+  test('429 is "temporarily unavailable", like 503, and is not cached', async () => {
+    const w = testnet({ status: 429, body: '{"code":"INTERNAL_ERROR","message":"slow down"}' });
+    assert.equal(errorOf(await w.resolver.resolve(VECTOR_DID)), DID_CERTNET_ERRORS.unavailable);
+    w.routes[`${GATEWAY}/v1/dids/${encodeURIComponent(VECTOR_DID)}`] = json(vectorBody());
+    assert.equal(errorOf(await w.resolver.resolve(VECTOR_DID)), null);
+  });
+
+  test('a document with several methods, one of them Ed25519 (the 0.2.0 vector key), resolves whole; each kid gets its own answer', async () => {
+    const ed = `${DID}#key-ed`;
+    const key2 = `${DID}#key-2`;
+    const mixed = didBody({
+      document: {
+        verificationMethod: [
+          ...didBody().document.verificationMethod,
+          { id: ed, type: 'JsonWebKey2020', controller: DID, publicKeyJwk: ED25519_JWK },
+          { id: key2, type: 'JsonWebKey2020', controller: DID, publicKeyJwk: issuerSigner.publicJwk },
+        ],
+        authentication: [KID, ed, key2], assertionMethod: [KID, ed],
+      },
+    });
+    const w = resolverWith({ [didUrl(DID)]: json(mixed) });
+    const r = await w.resolver.resolve(DID);
+    assert.equal(errorOf(r), null);
+    assert.deepEqual(r.didDocument?.verificationMethod?.map((m) => m.id), [KID, ed, key2]);
+    assert.deepEqual(await resolveDidVerificationKey(KID, w.resolver), { ok: true, publicJwk: issuerSigner.publicJwk });
+    assert.equal((await resolveDidVerificationKey(ed, w.resolver) as { code?: string }).code, 'ALG_NOT_ALLOWED');
+    assert.equal((await resolveDidVerificationKey(key2, w.resolver) as { code?: string }).code, 'KEY_NOT_FOUND', 'a method outside assertionMethod');
+    assert.equal((await resolveDidVerificationKey(`${DID}#key-gone`, w.resolver) as { code?: string }).code, 'KEY_NOT_FOUND', 'no such method');
+  });
+});
+
 describe('did:certnet resolver cache', () => {
   test('a second resolution within 60 s makes no request; after 60 s it does', async () => {
     const w = resolverWith({ [didUrl(DID)]: json(didBody()) });
@@ -220,7 +321,7 @@ describe('CertNet trust registry', () => {
 
   test('a recognised issuer for exactly this vct, with one GET of the encoded DID and vcType', async () => {
     const w = registryWith({ [tirUrl(DID)]: json(tirBody()) });
-    assert.deepEqual(await w.registry.lookupIssuer(DID, VCT.diploma, NOW), { trusted: true });
+    assert.deepEqual(await w.registry.lookupIssuer(DID, VCT.diploma, NOW), { trusted: true, displayName: DISPLAY_NAME });
     assert.deepEqual(w.calls, [{ url: `${GATEWAY}/v1/trust-registry/issuers/did%3Acertnet%3Alocal%3Aa1b2c3d4e5f67890?vcType=https%3A%2F%2Fidentra.awncorp.vn%2Fvct%2Fbang-tot-nghiep%2Fv1`, timeoutMs: 5000, maxBytes: 65_536 }]);
   });
 
@@ -274,6 +375,111 @@ describe('CertNet trust registry', () => {
     assert.equal((await w.registry.lookupIssuer(DID, VCT.diploma, NOW)).trusted, false, 'a withdrawal is seen at once');
     assert.equal(w.calls.length, 2);
     await assert.rejects(w.registry.lookupIssuer(DID, VCT.diploma, new Date(NaN)), TypeError);
+  });
+});
+
+describe('CertNet trust registry against contract 0.2.0', () => {
+  const registryWith = (routes: Record<string, Route | (() => Route)>, network: 'local' | 'testnet' = 'local') => {
+    const s = scriptedFetch(routes);
+    return { registry: createCertNetTrustRegistry({ gatewayUrl: GATEWAY, network, fetch: s.fetch }), ...s };
+  };
+  const lookup = (body: unknown, vct: string = VCT.diploma) => registryWith({ [tirUrl(DID, vct)]: json(body) }).registry.lookupIssuer(DID, vct, NOW);
+
+  test('unrecognized (the gateway: another type or outside the window) is a definitive "not trusted", never an outage, whatever else the answer holds', async () => {
+    for (const patch of [{ recognition: 'unrecognized' }, { recognition: 'unrecognized', vcTypes: [VCT.diploma], validFrom: null, validUntil: null }, { recognition: 'unrecognized', displayName: 'X' }]) {
+      const r = await lookup(tirBody(patch));
+      assert.equal(r.trusted, false, JSON.stringify(patch));
+      assert.equal('displayName' in r, false, 'no name with an answer that is not trusted');
+    }
+  });
+
+  test('only a value outside the three of the contract is a malformed answer', async () => {
+    for (const recognition of ['pending', 'Recognized', 'UNRECOGNIZED', 'not_recognized', '', null, true, undefined]) {
+      await assert.rejects(lookup(tirBody({ recognition })), TrustListUnavailableError, String(recognition));
+    }
+    for (const recognition of ['rejected', 'unrecognized']) assert.equal((await lookup(tirBody({ recognition }))).trusted, false, recognition);
+    assert.equal((await lookup(tirBody())).trusted, true);
+  });
+
+  test('429 is no usable answer: TrustListUnavailableError', async () => {
+    await assert.rejects(registryWith({ [tirUrl(DID)]: { status: 429, body: '{"code":"INTERNAL_ERROR","message":"x"}' } }).registry.lookupIssuer(DID, VCT.diploma, NOW), TrustListUnavailableError);
+  });
+
+  test('displayName: sanitised with a trusted answer; absent, mistyped or unusable is null and never fails the lookup', async () => {
+    assert.deepEqual(await lookup(tirBody({ displayName: `  ${DISPLAY_NAME} ` })), { trusted: true, displayName: DISPLAY_NAME });
+    for (const displayName of [undefined, null, 42, ['A'], { vi: 'A' }, '', '   ', 'A‮B', 'x'.repeat(121), '﻿Trường']) {
+      assert.deepEqual(await lookup(tirBody({ displayName })), { trusted: true, displayName: null }, JSON.stringify(displayName));
+    }
+    // The local checks still decide: the name of an answer that fails one is never given.
+    for (const patch of [{ vcTypes: ['UniversityDegreeCredential'] }, { validUntil: new Date(NOW.getTime() - 3_600_000).toISOString() }, { recognition: 'rejected' }]) {
+      const r = await lookup(tirBody(patch));
+      assert.deepEqual([r.trusted, 'displayName' in r], [false, false], JSON.stringify(patch));
+    }
+  });
+
+  test('the 0.2.0 TIR vectors: recognised with its displayName for UniversityDegreeCredential; vcType DrivingLicense unrecognized; rejected; not found. Only vcType is sent', async () => {
+    const VECTOR_DID = 'did:certnet:testnet:zDnaSampleP256Issuer01';
+    const url = (did: string, vct: string) => `${GATEWAY}/v1/trust-registry/issuers/${encodeURIComponent(did)}?vcType=${encodeURIComponent(vct)}`;
+    const base = { issuerDid: VECTOR_DID, displayName: 'Identra Sample P-256 University', scopes: ['education'], vcTypes: ['UniversityDegreeCredential'], chain: { blockHeight: 128 } };
+    const w = registryWith({
+      [url(VECTOR_DID, 'UniversityDegreeCredential')]: json({ ...base, recognition: 'recognized', proof: { height: 128, ops: {} } }),
+      [url(VECTOR_DID, 'DrivingLicense')]: json({ ...base, recognition: 'unrecognized' }),
+      [url('did:certnet:testnet:issuer-rejected', 'UniversityDegreeCredential')]: json({ issuerDid: 'did:certnet:testnet:issuer-rejected', recognition: 'rejected', reason: 'x', chain: { blockHeight: 128 } }),
+      [url('did:certnet:testnet:issuer-unknown', 'UniversityDegreeCredential')]: { status: 404, body: '{"code":"ISSUER_NOT_FOUND","message":"x"}' },
+    }, 'testnet');
+    assert.deepEqual(await w.registry.lookupIssuer(VECTOR_DID, 'UniversityDegreeCredential', NOW), { trusted: true, displayName: 'Identra Sample P-256 University' });
+    assert.equal((await w.registry.lookupIssuer(VECTOR_DID, 'DrivingLicense', NOW)).trusted, false);
+    assert.equal((await w.registry.lookupIssuer('did:certnet:testnet:issuer-rejected', 'UniversityDegreeCredential', NOW)).trusted, false);
+    assert.equal((await w.registry.lookupIssuer('did:certnet:testnet:issuer-unknown', 'UniversityDegreeCredential', NOW)).trusted, false);
+    assert.deepEqual(w.calls.map((c) => new URL(c.url).searchParams.toString()), ['vcType=UniversityDegreeCredential', 'vcType=DrivingLicense', 'vcType=UniversityDegreeCredential', 'vcType=UniversityDegreeCredential']);
+  });
+});
+
+describe('sanitizeIssuerDisplayName (ADR-0020 decision 13)', () => {
+  const f = sanitizeIssuerDisplayName;
+  test('one function, on both entry points', () => assert.equal(fromTextEntry, sanitizeIssuerDisplayName));
+
+  test('only strings', () => {
+    for (const v of [undefined, null, 42, true, {}, ['Trường'], new String('Trường')]) assert.equal(f(v), null, String(v));
+  });
+
+  test('NFC, then trimmed', () => {
+    const decomposed = 'Trường';
+    assert.notEqual(decomposed, 'Trường');
+    assert.equal(f(decomposed), 'Trường');
+    assert.equal(f('  Trường Mẫu  '), 'Trường Mẫu');
+    assert.equal(f(' 　Trường '), 'Trường', 'other white space');
+    assert.equal(f('Trường   Mẫu'), 'Trường   Mẫu', 'inner spaces kept');
+  });
+
+  test('1 to 120 code points after trimming, counted in code points, not UTF-16 units', () => {
+    assert.equal(ISSUER_DISPLAY_NAME_MAX_LENGTH, 120);
+    for (const v of ['', ' ', ' 　']) assert.equal(f(v), null, JSON.stringify(v));
+    assert.equal(f('A'), 'A');
+    assert.equal(f('ư'.repeat(120)), 'ư'.repeat(120));
+    assert.equal(f('ư'.repeat(121)), null);
+    assert.equal(f('ư'.repeat(120)), 'ư'.repeat(120), 'measured after NFC');
+    assert.equal(f(` ${'a'.repeat(120)} `), 'a'.repeat(120), 'measured after trimming');
+    assert.equal(f('\u{1D4E3}'.repeat(120)), '\u{1D4E3}'.repeat(120), '120 astral characters are 240 UTF-16 units');
+    assert.equal(f('\u{1D4E3}'.repeat(121)), null);
+  });
+
+  test('any control, bidi control or zero-width character makes it no name, also at an end that trimming would remove', () => {
+    const refused = [
+      ...[0x00, 0x09, 0x0a, 0x0d, 0x1b, 0x1f, 0x7f, 0x80, 0x85, 0x9f],
+      0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200e, 0x200f, 0x061c,
+      0x200b, 0x200c, 0x200d, 0x2060, 0xfeff,
+    ];
+    for (const cp of refused) {
+      const c = String.fromCodePoint(cp);
+      for (const v of [`Trường${c}Mẫu`, `${c}Trường`, `Trường${c}`]) assert.equal(f(v), null, `U+${cp.toString(16)} in ${JSON.stringify(v)}`);
+    }
+    // Neighbours of those ranges, not in the rule, stay.
+    for (const cp of [0x20, 0xa0, 0xa1, 0x061b, 0x061d, 0x200a, 0x2010, 0x202f, 0x2070, 0xfefe, 0xff01]) {
+      const v = `A${String.fromCodePoint(cp)}B`;
+      assert.equal(f(v), v, `U+${cp.toString(16)}`);
+    }
+    assert.equal(f('Đại học Quốc gia Hà Nội — 東京大学 & جامعة "A"'), 'Đại học Quốc gia Hà Nội — 東京大学 & جامعة "A"');
   });
 });
 

@@ -1,6 +1,7 @@
 // Fixtures for the DID trust path (ADR-0020): an issuer DID with a P-256 key generated at run time,
-// gateway answers shaped exactly like the CertNet contract of 25/11 (4-openapi.yaml
-// DidResolutionResult and TrustLookupResult), and a verifier wired to a scripted gateway.
+// gateway answers shaped exactly like the CertNet contract 0.2.0 of 03/12 (3-openapi-0.2.0.yaml
+// DidResolutionResult and TrustLookupResult, with `chain.blockHeight`), and a verifier wired to a
+// scripted gateway.
 import {
   createCertNetDidResolver,
   createCertNetTrustRegistry,
@@ -22,7 +23,7 @@ export const DID = 'did:certnet:local:a1b2c3d4e5f67890';
 export const KID = `${DID}#key-1`;
 export const OTHER_DID = 'did:certnet:local:0011223344556677';
 export const DID_STATUS = { idx: 7, uri: 'https://truong-did.example.vn/issuers/truong-did/status/1' };
-/** The Ed25519 key of the sample DID document of 1-did-certnet.md section 2. */
+/** The Ed25519 key of the test vector `did:certnet:testnet:z6MkSampleResolver001` (2-test-vectors.md 1.2). */
 export const ED25519_JWK = { kty: 'OKP', crv: 'Ed25519', x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo' };
 
 /** A P-256 signer whose `kid` is `kid` (and no x5c). */
@@ -34,6 +35,9 @@ export const issuerSigner = await didSigner();
 
 export const didUrl = (did: string) => `${GATEWAY}/v1/dids/${encodeURIComponent(did)}`;
 export const tirUrl = (did: string, vct: string = VCT.diploma) => `${GATEWAY}/v1/trust-registry/issuers/${encodeURIComponent(did)}?vcType=${encodeURIComponent(vct)}`;
+
+/** The name the recognising body wrote for DID in the trust registry fixtures. */
+export const DISPLAY_NAME = 'Trường Đại học DID Mẫu (TEST)';
 
 /** A DidResolutionResult as the gateway sends it (one key in authentication and assertionMethod, like CreateDid). */
 export function didBody(o: { did?: string; jwk?: object; kid?: string; document?: Record<string, unknown>; metadata?: Record<string, unknown>; top?: Record<string, unknown> } = {}) {
@@ -50,7 +54,7 @@ export function didBody(o: { did?: string; jwk?: object; kid?: string; document?
       ...o.document,
     },
     ...(o.metadata ? { metadata: o.metadata } : {}),
-    chain: { blockHeight: 12, txHash: null, proof: null },
+    chain: { blockHeight: 128 },
     ...o.top,
   };
 }
@@ -59,11 +63,14 @@ export function didBody(o: { did?: string; jwk?: object; kid?: string; document?
 export function tirBody(patch: Record<string, unknown> = {}) {
   return {
     issuerDid: DID,
+    displayName: DISPLAY_NAME,
     recognition: 'recognized',
+    reason: null,
     scopes: ['education'],
     vcTypes: [VCT.diploma],
+    accreditedBy: 'certnet1accreditor0000000000000000000000000',
     accreditingBody: { id: 'did:certnet:local:accreditor-01', name: 'Bo Giao Duc (TEST)' },
-    chain: { blockHeight: 12, txHash: null, proof: null },
+    chain: { blockHeight: 128 },
     ...patch,
   };
 }

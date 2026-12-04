@@ -1,6 +1,8 @@
-// did:certnet resolved through the CertNet gateway (ADR-0020 sections 4 and 9; CertNet spec of
-// 25/11: 1-did-certnet.md, 4-openapi.yaml `GET /v1/dids/{did}`). The gateway's answers are unsigned:
-// its URL is trusted configuration. Every request goes through the injected HttpFetch.
+// did:certnet resolved through the CertNet gateway (ADR-0020 decisions 4, 9, 12 and 15; CertNet
+// contract 0.2.0 of 03/12: 3-openapi-0.2.0.yaml `GET /v1/dids/{did}`). The gateway's URL is trusted
+// configuration: `chain` and `proof` of an answer are not read, and `prove` is never sent. Only the
+// current document is asked for: never `versionTime` nor `versionId` (decision 12). Every request
+// goes through the injected HttpFetch.
 import { DID_RESOLUTION_UNAVAILABLE_ERROR } from './did-jwk.js';
 import type { Clock, DidDocument, DidResolutionResult, DidResolver, DidVerificationMethod, HttpFetch } from './interfaces.js';
 import { fetchBody } from './token-cache.js';
@@ -16,13 +18,16 @@ export const DID_CERTNET_ERRORS = Object.freeze({
   invalidDid: 'invalidDid',
   /** 404. */
   notFound: 'notFound',
-  /** 410, or `metadata.deactivated` true. */
+  /** 410, or `metadata.deactivated` or `document.deactivated` true. */
   deactivated: 'deactivated',
   /** A 200 answer that is not the contract's DidResolutionResult for this DID. */
   invalidDidDocument: 'invalidDidDocument',
-  /** `versionTime` was given (the gateway of 25/11 answers 501). */
+  /**
+   * `versionTime` was given. Refused on purpose: Identra checks a credential against the current DID
+   * document only and never resolves at signing time, whose `iat` the key holder writes (ADR-0020 decision 12).
+   */
   versionTimeNotSupported: 'versionTimeNotSupported',
-  /** 5xx, another status, timeout, fetch rejection, oversized or non-JSON body. */
+  /** 5xx, 429, another status, timeout, fetch rejection, oversized or non-JSON body. */
   unavailable: DID_RESOLUTION_UNAVAILABLE_ERROR,
 });
 
@@ -65,8 +70,11 @@ function fromBody(did: string, body: Record<string, unknown>): DidResolutionResu
   const meta = body['metadata'];
   if (body['did'] !== did || !isObject(doc) || doc['id'] !== did) return bad('the answer is not about this DID');
   if (meta !== undefined && !isObject(meta)) return bad('metadata is not an object');
-  if (meta !== undefined && meta['deactivated'] !== undefined && typeof meta['deactivated'] !== 'boolean') return bad('metadata.deactivated is not a boolean');
-  if (meta?.['deactivated'] === true) return failure(DID_CERTNET_ERRORS.deactivated, 'the DID is deactivated');
+  // Contract 0.2.0 has the flag in both places; either one true is a deactivated DID.
+  for (const [where, o] of [['metadata', meta], ['document', doc]] as const) {
+    if (o !== undefined && o['deactivated'] !== undefined && typeof o['deactivated'] !== 'boolean') return bad(`${where}.deactivated is not a boolean`);
+  }
+  if (meta?.['deactivated'] === true || doc['deactivated'] === true) return failure(DID_CERTNET_ERRORS.deactivated, 'the DID is deactivated');
   const vms = doc['verificationMethod'];
   if (!Array.isArray(vms)) return bad('verificationMethod is not a list');
   const methods: DidVerificationMethod[] = [];
@@ -145,7 +153,9 @@ export function createCertNetDidResolver(options: {
       try {
         if (!isCertNetDid(did)) return failure(DID_CERTNET_ERRORS.invalidDid, 'not did:certnet:<network>:<id>');
         if (!isCertNetDid(did, network)) return failure(DID_CERTNET_ERRORS.invalidDid, 'a DID of another network');
-        if (opts?.versionTime !== undefined) return failure(DID_CERTNET_ERRORS.versionTimeNotSupported, 'resolving at a versionTime is not supported');
+        if (opts?.versionTime !== undefined) {
+          return failure(DID_CERTNET_ERRORS.versionTimeNotSupported, 'resolving at a versionTime is refused: only the current DID document is used (ADR-0020 decision 12)');
+        }
         const now = clock.now().getTime();
         const held = cache.get(did);
         cache.delete(did);

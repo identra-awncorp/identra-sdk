@@ -1,9 +1,11 @@
-// DidTrustRegistry over the CertNet trust registry (TIR) through the gateway (ADR-0020 section 5;
-// CertNet spec of 25/11: 3-trust-registry.md, 4-openapi.yaml `GET /v1/trust-registry/issuers/{issuerDid}`).
-// Nothing is cached: a withdrawn recognition takes effect at the next check.
+// DidTrustRegistry over the CertNet trust registry (TIR) through the gateway (ADR-0020 decisions 5,
+// 11 and 13; CertNet contract 0.2.0 of 03/12: 3-openapi-0.2.0.yaml `GET /v1/trust-registry/issuers/{issuerDid}`).
+// Nothing is cached: a withdrawn recognition takes effect at the next check. `chain` and `proof` of
+// the answer are not read (decision 15): neither `atTime` nor `prove` is ever sent.
 import { certNetGateway, CERTNET_RESPONSE_MAX_BYTES, isCertNetDid, type CertNetNetwork } from '../did-certnet.js';
 import type { DidIssuerTrust, DidTrustRegistry, HttpFetch } from '../interfaces.js';
 import { TrustListUnavailableError } from '../results.js';
+import { sanitizeIssuerDisplayName } from '../text.js';
 import { fetchBody } from '../token-cache.js';
 import { CLOCK_SKEW_MS } from '../x509/chain.js';
 
@@ -24,16 +26,20 @@ function instantMs(s: unknown): number | null {
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** The three values of `recognition` in contract 0.2.0; any other is a malformed answer. */
+const RECOGNITIONS: readonly unknown[] = ['recognized', 'rejected', 'unrecognized'];
 const notTrusted = (detail: string): DidIssuerTrust => ({ trusted: false, detail });
 
 /**
  * `lookupIssuer(did, vct, at)` asks `GET <gatewayUrl>/v1/trust-registry/issuers/<did>?vcType=<vct>`
  * and trusts only a 200 whose `issuerDid` is `did`, `recognition` is `recognized`, `vcTypes` holds
  * exactly `vct` (compared here, the gateway's filter is not relied on), and `at` is within
- * `[validFrom − 60 s, validUntil + 60 s]` for each bound present and not null. 404, `rejected`, another
- * type or outside the window: not trusted. Any other answer (5xx, another status, timeout, oversized,
- * not the contract's shape, another `issuerDid`): rejects with TrustListUnavailableError. A DID that is
- * not `did:certnet` of `network` is not trusted without a request. TypeError for bad options or `at`.
+ * `[validFrom − 60 s, validUntil + 60 s]` for each bound present and not null; that answer carries
+ * `displayName` through sanitizeIssuerDisplayName (null when absent or unusable). 404, `rejected`,
+ * `unrecognized`, another type or outside the window: not trusted. Any other answer (5xx, 429, another
+ * status, timeout, oversized, not the contract's shape, a `recognition` outside its three values,
+ * another `issuerDid`): rejects with TrustListUnavailableError. A DID that is not `did:certnet` of
+ * `network` is not trusted without a request. TypeError for bad options or `at`.
  */
 export function createCertNetTrustRegistry(options: { gatewayUrl: string; network: CertNetNetwork; fetch: HttpFetch }): DidTrustRegistry {
   const base = certNetGateway(options);
@@ -60,7 +66,7 @@ export function createCertNetTrustRegistry(options: { gatewayUrl: string; networ
       } catch {
         throw unavailable('the answer is not JSON');
       }
-      if (!isObject(r) || (r['recognition'] !== 'recognized' && r['recognition'] !== 'rejected')) throw unavailable('the answer is not a TrustLookupResult');
+      if (!isObject(r) || !RECOGNITIONS.includes(r['recognition'])) throw unavailable('the answer is not a TrustLookupResult');
       if (r['issuerDid'] !== did) throw unavailable('the answer is about another DID');
       const types = r['vcTypes'];
       if (types !== undefined && !(Array.isArray(types) && types.every((v) => typeof v === 'string'))) throw unavailable('vcTypes is not a list of strings');
@@ -71,12 +77,14 @@ export function createCertNetTrustRegistry(options: { gatewayUrl: string; networ
         if (v !== undefined && v !== null && ms === null) throw unavailable(`${name} is not a date-time`);
         window.push(ms);
       }
-      if (r['recognition'] !== 'recognized') return notTrusted('the issuer is rejected in the CertNet trust registry');
+      if (r['recognition'] === 'rejected') return notTrusted('the issuer is rejected in the CertNet trust registry');
+      // ADR-0020 decision 11: the gateway's own "not for this type or time", a definitive answer.
+      if (r['recognition'] === 'unrecognized') return notTrusted('the issuer is not recognised by the CertNet trust registry for this type or time');
       if (!types?.includes(vct)) return notTrusted('the issuer is not recognised for this credential type');
       const [from, until] = window;
       if (from != null && t < from - CLOCK_SKEW_MS) return notTrusted('the recognition is not valid yet');
       if (until != null && t > until + CLOCK_SKEW_MS) return notTrusted('the recognition has expired');
-      return { trusted: true };
+      return { trusted: true, displayName: sanitizeIssuerDisplayName(r['displayName']) };
     },
   };
 }

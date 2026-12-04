@@ -104,8 +104,12 @@ export interface TrustRegistry {
   lookup(fingerprint: string, at?: Date): Promise<TrustEntry | null>;
 }
 
-/** The answer of a DidTrustRegistry; never a display name (ADR-0020 section 1). */
-export type DidIssuerTrust = { trusted: true } | { trusted: false; /** For logs only. */ detail: string };
+/**
+ * The answer of a DidTrustRegistry. `displayName`: only with `trusted: true`, the name the
+ * recognising body wrote in the registry (ADR-0020 decision 13); verification passes it through
+ * sanitizeIssuerDisplayName again, and absent, null or unusable means "no name" (never a failure).
+ */
+export type DidIssuerTrust = { trusted: true; displayName?: string | null } | { trusted: false; /** For logs only. */ detail: string };
 
 export interface DidTrustRegistry {
   /**
