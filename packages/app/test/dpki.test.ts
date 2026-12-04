@@ -11,6 +11,7 @@ import {
   buildCatalogue, createInMemorySecretStorage, createSoftwareKeyStore, MAX_DID_LENGTH, MAX_PRESENTATION_PINS, MAX_PRESENTATION_SENDS, type ResolvedPresentation, type WalletKeyStore,
 } from '@identra/sdk-app';
 import { matchesDeclaredIssuer, onlyListsUnavailable } from '../dist/wallet/issuance.js';
+import { didIssuerNameOf } from '../dist/wallet/credentials.js';
 import { createWorld, DID, DID_ISS, fakeGateway, ISS, leafSigner, newSession, ORIGIN, startListener, type Handler, type Listener, type World } from './helpers/world.js';
 
 let listener: Listener;
@@ -248,6 +249,15 @@ describe('receiving from a DID issuer', () => {
     assert.deepEqual([plain.rows.size, plain.secrets.size], [0, 0]);
     assert.deepEqual(world.gateway.state.calls, []);
   });
+});
+
+test('didIssuerNameOf: the wallet gives a name only with its own sight of a passing issuer_trust check (defence in depth, whatever core puts in the credential)', () => {
+  const credential = { trustPath: 'did' as const, vct: VCT.diploma, iss: DID, iat: 0, issuerDid: DID, issuerDisplayName: NAME, issuer: null };
+  const trust = (ok: boolean, code: string | null) => [{ id: 'did_resolution', ok: true, code: null }, { id: 'issuer_trust', ok, code }] as never;
+  assert.equal(didIssuerNameOf({ ok: true, checks: trust(true, null), credential }), NAME);
+  for (const code of ['ISSUER_NOT_TRUSTED', 'TRUST_LIST_UNAVAILABLE', 'SKIPPED']) assert.equal(didIssuerNameOf({ ok: false, checks: trust(false, code), credential }), null, code);
+  assert.equal(didIssuerNameOf({ ok: false, checks: [{ id: 'did_resolution', ok: true, code: null }] as never, credential }), null, 'no issuer_trust check');
+  assert.equal(didIssuerNameOf({ ok: false, checks: trust(true, null) }), null, 'no credential');
 });
 
 describe('not checked yet versus refused', () => {
