@@ -1,5 +1,5 @@
 // The credentials the wallet holds: list (no decryption), display data, status refresh, removal.
-import { decodeCredentialUnverified, verifyStoredCredential, type Check, type StatusChecker } from '@identra/sdk-core';
+import { decodeCredentialUnverified, verifyStoredCredential, type Check, type CredentialVerificationResult, type StatusChecker } from '@identra/sdk-core';
 import type { CredentialMetadata, StoredCredentialStatus } from '../credential-vault.js';
 import { verifyOptionsOf, type WalletContext } from './context.js';
 import { didUnresolved, onlyListsUnavailable } from './issuance.js';
@@ -22,20 +22,43 @@ export const trustPathOf = (r: Pick<CredentialMetadata, 'issuer_did'>): { trustP
 // Asked nothing: a display name needs the issuer_trust check, not the credential's status.
 const noStatusRequest: StatusChecker = { check: async () => 'unavailable' };
 
+const trustPassed = (r: Pick<CredentialVerificationResult, 'checks'>) => r.checks.some((c) => c.id === 'issuer_trust' && c.ok);
+
+/** The CertNet trust registry name of a DID credential's verification, only when its issuer_trust check passed; else null. */
+export const didIssuerNameOf = (r: CredentialVerificationResult): string | null =>
+  r.credential?.trustPath === 'did' && trustPassed(r) ? r.credential.issuerDisplayName : null;
+
+/** What a view of a credential says about its issuer's name: `issuerDisplayName` only for a DID row. */
+export type IssuerNames = { issuerName: string | null; issuerDisplayName?: string | null };
+
 /**
- * The trust-list name of a stored credential's issuer, only from a passing issuer_trust check
- * (chain, signature, purpose `vc`, organisation and `vct` of the trust list entry); null otherwise,
- * e.g. while the trust list cannot be read. Never requests a status list. Always null on the DID
- * path, which has no names (ADR-0020): it is not enabled here, so no gateway request is made.
+ * The names of a stored credential's issuer, each only from an issuer_trust check that passes NOW;
+ * never stored, never taken from the credential or the issuer's metadata, and no status list is
+ * requested. X.509 row: `{ issuerName }` from the trust list (chain, signature, purpose `vc`,
+ * organisation and `vct` of the entry), null e.g. while the trust list cannot be read; no gateway
+ * request. DID row (ADR-0020 decision 13): `{ issuerName: null, issuerDisplayName }`, the name the
+ * recognising body wrote in the CertNet trust registry, asked of the gateway now (the DID resolution
+ * may come from the resolver's cache, the registry answer never does). Null when the wallet has no
+ * `dpki`, when CertNet cannot be reached now, when the issuer is not (or no longer) recognised for
+ * this type, or when the registry has no usable name: the UI then shows the DID alone.
  */
-export async function issuerNameOf(ctx: WalletContext, compact: string): Promise<string | null> {
+export async function issuerNamesOf(ctx: WalletContext, compact: string, trustPath: 'x509' | 'did'): Promise<IssuerNames> {
+  if (trustPath === 'did') {
+    if (!ctx.dpki) return { issuerName: null, issuerDisplayName: null };
+    try {
+      return { issuerName: null, issuerDisplayName: didIssuerNameOf(await verifyStoredCredential(compact, verifyOptionsOf(ctx, noStatusRequest))) };
+    } catch {
+      return { issuerName: null, issuerDisplayName: null };
+    }
+  }
   try {
+    // The DID path is off here: an X.509 row asks no gateway.
     const { dpki, ...options } = verifyOptionsOf(ctx, noStatusRequest);
     void dpki;
     const r = await verifyStoredCredential(compact, options);
-    return r.checks.some((c) => c.id === 'issuer_trust' && c.ok) ? (r.credential?.issuer?.ten ?? null) : null;
+    return { issuerName: trustPassed(r) ? (r.credential?.issuer?.ten ?? null) : null };
   } catch {
-    return null;
+    return { issuerName: null };
   }
 }
 
@@ -46,7 +69,7 @@ export interface CredentialSummary {
   issuerUri: string;
   /** How the issuer is recognised: `x509` through its certificate and the trust list, `did` through CertNet (ADR-0020). */
   trustPath: 'x509' | 'did';
-  /** The issuer's did:certnet DID on the DID path (shown instead of a name, which this path has not); else null. */
+  /** The issuer's did:certnet DID on the DID path, always shown (CredentialDetails adds its CertNet name when there is one); else null. */
   issuerDid: string | null;
   /** Cached by refreshStatus (and set to valid on receipt). */
   status: WalletCredentialStatus | null;
@@ -57,6 +80,13 @@ export interface CredentialSummary {
 export interface CredentialDetails extends CredentialSummary {
   /** From the trust list; null while it cannot be read, and always on the DID path. */
   issuerName: string | null;
+  /**
+   * DID path only (absent on X.509): the name of `issuerDid` in the CertNet trust registry, from a
+   * recognition check made for this call (issuerNamesOf); null when CertNet cannot be reached now,
+   * the issuer is not recognised, or there is no usable name. Show it WITH the DID and a note that
+   * the recognising body wrote it on CertNet; with null show the DID alone.
+   */
+  issuerDisplayName?: string | null;
   iat: number;
   /** The disclosed subject claims, as stored. Display only: decoded, not re-verified. */
   claims: Record<string, unknown>;
@@ -88,7 +118,7 @@ export function createCredentials(ctx: WalletContext) {
         ok: true,
         credential: {
           ...summaryOf(row),
-          issuerName: await issuerNameOf(ctx, opened.compact),
+          ...(await issuerNamesOf(ctx, opened.compact, trustPathOf(row).trustPath)),
           iat: payload['iat'] as number,
           claims: Object.fromEntries(disclosures.map((d) => [d.name, d.value])),
         },
@@ -99,9 +129,12 @@ export function createCredentials(ctx: WalletContext) {
      * Re-runs verifyStoredCredential and caches the answer in the row. The checks come with it so the
      * app can say why. `lastValidAt` is when the credential was last known valid: now when it is,
      * else the previous check when that one said valid, else null (the row keeps one check time only).
+     * `issuerDisplayName`, for a DID credential only: the CertNet trust registry name from this
+     * re-check, null unless its issuer_trust check passed (no name is kept from an earlier check).
      */
     async refreshStatus(id: string): Promise<
-      { ok: true; status: WalletCredentialStatus; checks: Check[]; checkedAt: string; lastValidAt: string | null } | WalletFailure
+      | { ok: true; status: WalletCredentialStatus; checks: Check[]; checkedAt: string; lastValidAt: string | null; issuerDisplayName?: string | null }
+      | WalletFailure
     > {
       const opened = await open(id);
       if (!opened.ok) return opened;
@@ -121,7 +154,8 @@ export function createCredentials(ctx: WalletContext) {
         return { ok: false, code: vaultFailureCode(e) };
       }
       const lastValidAt = status === 'valid' ? checkedAt.toISOString() : before?.status_cache === 'valid' ? before.status_checked_at : null;
-      return { ok: true, status: toWallet(status)!, checks: r.checks, checkedAt: checkedAt.toISOString(), lastValidAt };
+      const didRow = typeof before?.issuer_did === 'string' || r.credential?.trustPath === 'did';
+      return { ok: true, status: toWallet(status)!, checks: r.checks, checkedAt: checkedAt.toISOString(), lastValidAt, ...(didRow ? { issuerDisplayName: didIssuerNameOf(r) } : {}) };
     },
 
     /** Deletes the row and its wallet key; removing an unknown id succeeds. */

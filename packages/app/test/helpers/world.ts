@@ -181,14 +181,14 @@ export async function newDidSigner(did = DID): Promise<Signer> {
 }
 
 /**
- * A FAKE CertNet gateway (no gateway exists here): the two read routes of the spec of 25/11
- * (4-openapi.yaml), `GET /v1/dids/{did}` -> DidResolutionResult and `GET /v1/trust-registry/issuers/{did}`
+ * A FAKE CertNet gateway (no gateway exists here): the two read routes of contract 0.2.0
+ * (3-openapi-0.2.0.yaml), `GET /v1/dids/{did}` -> DidResolutionResult and `GET /v1/trust-registry/issuers/{did}`
  * -> TrustLookupResult, as an injected HttpFetch. `down` answers 503 to every request, `tirDown` to the
- * trust registry only; `recognition` scripts the TIR answer.
+ * trust registry only; `recognition` and `displayName` script the TIR answer.
  */
 export function fakeGateway(base = 'https://gateway.certnet.test') {
   const keys = new Map<string, { kid: string; jwk: object }>();
-  const state = { down: false, tirDown: false, recognition: 'recognized', calls: [] as string[] };
+  const state = { down: false, tirDown: false, recognition: 'recognized', displayName: 'Trường DID Mẫu (TEST)' as unknown, calls: [] as string[] };
   const answer = (status: number, body: unknown) => ({ status, headers: { get: () => null }, text: async () => JSON.stringify(body) });
   const fetch: HttpFetch = async (url) => {
     state.calls.push(url);
@@ -207,13 +207,13 @@ export function fakeGateway(base = 'https://gateway.certnet.test') {
           authentication: [key.kid], assertionMethod: [key.kid],
         },
         metadata: { deactivated: false },
-        chain: { blockHeight: 12, txHash: null, proof: null },
+        chain: { blockHeight: 12 },
       });
     }
     if (u.pathname.startsWith('/v1/trust-registry/issuers/')) {
       if (state.tirDown) return answer(503, { error: 'unavailable' });
       if (!key) return answer(404, { error: 'not found' });
-      return answer(200, { issuerDid: did, recognition: state.recognition, scopes: ['education'], vcTypes: [VCT.diploma], validFrom: null, validUntil: null, chain: { blockHeight: 12, txHash: null, proof: null } });
+      return answer(200, { issuerDid: did, displayName: state.displayName, recognition: state.recognition, scopes: ['education'], vcTypes: [VCT.diploma], validFrom: null, validUntil: null, chain: { blockHeight: 12 } });
     }
     return answer(404, { error: 'not found' });
   };

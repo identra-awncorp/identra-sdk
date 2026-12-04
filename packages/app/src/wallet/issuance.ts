@@ -55,11 +55,14 @@ export interface ResolvedOffer {
 /**
  * `status: 'unknown'` when the credential itself verified but the trust list or its status list
  * could not be read at receipt; refreshStatus settles it later. `issuerName` is then null when the
- * trust list was the one missing. On the DID path (ADR-0020) `issuerDid` is the issuer's DID and
- * `issuerName` is always null; `issuerDid` is absent on the X.509 path.
+ * trust list was the one missing. On the DID path (ADR-0020) `issuerDid` is the issuer's DID,
+ * `issuerName` is always null, and `issuerDisplayName` is the name the recognising body wrote for
+ * that DID in the CertNet trust registry, from the receipt's passing issuer_trust check (null when
+ * the registry could not be read or gave no usable name; decision 13); show it WITH the DID.
+ * `issuerDid` and `issuerDisplayName` are absent on the X.509 path.
  */
 export type AcceptResult =
-  | { ok: true; credentialId: string; vct: string; issuerName: string | null; issuerDid?: string; status: 'valid' | 'unknown' }
+  | { ok: true; credentialId: string; vct: string; issuerName: string | null; issuerDid?: string; issuerDisplayName?: string | null; status: 'valid' | 'unknown' }
   | AcceptFailure;
 
 /**
@@ -85,7 +88,7 @@ const DEFAULT_TOKEN_SECONDS = 60;
 /** A token this close to its expiry is not used any more. */
 const TOKEN_MARGIN_MS = 5_000;
 
-interface Received { compact: string; keyId: string; vct: string; issuerDid: string | null; issuerName: string | null; listsDown: boolean }
+interface Received { compact: string; keyId: string; vct: string; issuerDid: string | null; issuerName: string | null; issuerDisplayName: string | null; listsDown: boolean }
 /** A credential the issuer sent, not verified yet, with the wallet key it is bound to. */
 interface Unverified { compact: string; keyId: string; publicJwk: EcPublicJwk }
 
@@ -281,7 +284,8 @@ export function createIssuance(ctx: WalletContext) {
       const id = savedId;
       await storage(() => ctx.vault.setStatus(id, r.listsDown ? 'unavailable' : 'valid', ctx.clock.now()));
       state.received = null;
-      return { ok: true, credentialId: id, vct: r.vct, issuerName: r.issuerName, ...(r.issuerDid ? { issuerDid: r.issuerDid } : {}), status: r.listsDown ? 'unknown' : 'valid' };
+      const did = r.issuerDid ? { issuerDid: r.issuerDid, issuerDisplayName: r.issuerDisplayName } : {};
+      return { ok: true, credentialId: id, vct: r.vct, issuerName: r.issuerName, ...did, status: r.listsDown ? 'unknown' : 'valid' };
     } catch (e) {
       if (savedId !== undefined) {
         const id = savedId;
@@ -490,7 +494,9 @@ export function createIssuance(ctx: WalletContext) {
       if (!required || !required.every((n) => !Object.hasOwn(payload, n) && disclosedOnce(n))) throw new Fail(C.CLAIMS_INCOMPLETE);
 
       const issuerDid = credential.trustPath === 'did' ? credential.issuerDid : null;
-      return storeReceived(state, { compact, keyId, vct: credential.vct, issuerDid, issuerName: credential.issuer?.ten ?? null, listsDown });
+      // Core gives the registry name only with a passing issuer_trust check (decision 13).
+      const issuerDisplayName = credential.trustPath === 'did' ? credential.issuerDisplayName : null;
+      return storeReceived(state, { compact, keyId, vct: credential.vct, issuerDid, issuerName: credential.issuer?.ten ?? null, issuerDisplayName, listsDown });
     } catch (e) {
       await ctx.keyStore.delete(u.keyId).catch(() => {});
       return fails(e, tokenUsable(state));

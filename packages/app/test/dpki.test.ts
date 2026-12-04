@@ -19,6 +19,8 @@ after(() => listener.close());
 
 type TestWallet = ReturnType<World['newWallet']>;
 const OTHER_DID = 'did:certnet:local:khacdid0002';
+/** The name the fake gateway's trust registry gives the DID issuer (helpers/world.ts). */
+const NAME = 'Trường DID Mẫu (TEST)';
 
 async function resolved(world: World, w: TestWallet) {
   const created = await world.offer();
@@ -58,15 +60,16 @@ async function resolvedRequest(w: TestWallet, verifier: Awaited<ReturnType<World
 }
 
 describe('receiving from a DID issuer', () => {
-  test('end to end: received, stored with its trust path and DID, shown without a name, re-checked, catalogued by URL, presented, removed', async () => {
+  test('end to end: received, stored with its trust path and DID, shown with its trust registry name beside the DID, re-checked, catalogued by URL, presented, removed', async () => {
     const world = await createWorld(listener, { did: {} });
     const w = world.newDidWallet();
     const { offer, txCode } = await resolved(world, w);
     assert.equal(offer.issuerUri, DID_ISS);
     const accepted = await w.wallet.offers.accept(offer, { txCode });
-    assert.deepEqual({ ...accepted, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, status: 'valid' });
+    assert.deepEqual({ ...accepted, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, issuerDisplayName: NAME, status: 'valid' });
     if (!accepted.ok) return;
     const row = [...w.rows.values()][0]!;
+    assert.equal(JSON.stringify(row).includes(NAME), false, 'the name is never stored');
     assert.deepEqual([row.issuer, row.issuer_did, row.status_cache], [DID_ISS, DID, 'valid']);
     assert.equal(decodeCredentialUnverified(await w.vault.open(row.id)).payload['iss'], DID);
     // The gateway was reached only through the resolver and the trust registry.
@@ -80,9 +83,9 @@ describe('receiving from a DID issuer', () => {
     });
     const details = await w.wallet.credentials.get(accepted.credentialId);
     assert.ok(details.ok);
-    assert.deepEqual([details.credential.trustPath, details.credential.issuerDid, details.credential.issuerName], ['did', DID, null]);
+    assert.deepEqual([details.credential.trustPath, details.credential.issuerDid, details.credential.issuerName, details.credential.issuerDisplayName], ['did', DID, null, NAME]);
     const refreshed = await w.wallet.credentials.refreshStatus(accepted.credentialId);
-    assert.deepEqual([refreshed.ok, refreshed.ok && refreshed.status], [true, 'valid']);
+    assert.deepEqual([refreshed.ok, refreshed.ok && refreshed.status, refreshed.ok && refreshed.issuerDisplayName], [true, 'valid', NAME]);
     assert.ok(refreshed.ok && refreshed.checks.some((c) => c.id === 'did_resolution' && c.ok));
     // The backup catalogue names the credential issuer URL, where the credential can be asked for again.
     assert.deepEqual(buildCatalogue(await w.vault.list()), { version: 1, items: [{ vct: VCT.diploma, issuer: DID_ISS }] });
@@ -92,11 +95,11 @@ describe('receiving from a DID issuer', () => {
     const session = await newSession(verifier);
     const request = await w.wallet.presentations.resolve(session.qr);
     assert.ok(request.ok, JSON.stringify(request));
-    assert.deepEqual(request.request.matches.map((m) => [m.credentialId, m.trustPath, m.issuerDid, m.issuerName]), [[accepted.credentialId, 'did', DID, null]]);
+    assert.deepEqual(request.request.matches.map((m) => [m.credentialId, m.trustPath, m.issuerDid, m.issuerName, m.issuerDisplayName]), [[accepted.credentialId, 'did', DID, null, NAME]]);
     assert.deepEqual(await w.wallet.presentations.submit(request.request, { credentialId: accepted.credentialId, claimSetIndex: 1 }), { ok: true });
     const done = (await verifier.session(session.id))!;
     assert.equal(done.status, 'verified', JSON.stringify(done.result));
-    assert.deepEqual([done.result?.trustPath, done.result?.issuerDid, 'issuer' in done.result!], ['did', DID, false]);
+    assert.deepEqual([done.result?.trustPath, done.result?.issuerDid, done.result?.issuerDisplayName, 'issuer' in done.result!], ['did', DID, NAME, false]);
 
     assert.deepEqual(await w.wallet.credentials.remove(accepted.credentialId), { ok: true });
     assert.deepEqual([w.rows.size, w.secrets.size], [0, 0]);
@@ -262,7 +265,7 @@ describe('not checked yet versus refused', () => {
     world.gateway.state.down = false;
     const credentialRequests = listener.requests.filter((r) => r === 'POST /issuers/truong-did/credential').length;
     const ok = await w.wallet.offers.accept(offer);
-    assert.deepEqual({ ...ok, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, status: 'valid' });
+    assert.deepEqual({ ...ok, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, issuerDisplayName: NAME, status: 'valid' });
     assert.equal(listener.requests.filter((r) => r === 'POST /issuers/truong-did/credential').length, credentialRequests, 'no second credential request');
     assert.deepEqual([w.rows.size, w.secrets.size], [1, 1]);
 
@@ -322,30 +325,43 @@ describe('not checked yet versus refused', () => {
     assert.deepEqual([w.rows.size, w.secrets.size], [0, 0]);
   });
 
-  test('trust registry down at receipt: stored as not checked yet, then valid on a later re-check; rejected later: not valid; gateway down later: unknown', async () => {
+  test('trust registry down at receipt: stored as not checked yet, then valid on a later re-check; rejected or unrecognized later: not valid; gateway down later: unknown. The name only with a passing recognition check, never kept from an earlier one', async () => {
     const world = await createWorld(listener, { did: {} });
     const w = world.newDidWallet();
+    const nameNow = async (id: string) => {
+      const d = await w.wallet.credentials.get(id);
+      assert.ok(d.ok);
+      return d.credential.issuerDisplayName;
+    };
     const { offer, txCode } = await resolved(world, w);
     world.gateway.state.tirDown = true;
     const accepted = await w.wallet.offers.accept(offer, { txCode });
-    assert.deepEqual({ ...accepted, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, status: 'unknown' });
+    assert.deepEqual({ ...accepted, credentialId: 'x' }, { ok: true, credentialId: 'x', vct: VCT.diploma, issuerName: null, issuerDid: DID, issuerDisplayName: null, status: 'unknown' });
     if (!accepted.ok) return;
+    const id = accepted.credentialId;
     assert.equal([...w.rows.values()][0]!.status_cache, 'unavailable');
-    const still = await w.wallet.credentials.refreshStatus(accepted.credentialId);
-    assert.deepEqual([still.ok && still.status, still.ok && codeAt(still.checks, 'issuer_trust')], ['unknown', 'TRUST_LIST_UNAVAILABLE']);
+    const still = await w.wallet.credentials.refreshStatus(id);
+    assert.deepEqual([still.ok && still.status, still.ok && codeAt(still.checks, 'issuer_trust'), still.ok && still.issuerDisplayName], ['unknown', 'TRUST_LIST_UNAVAILABLE', null]);
+    assert.equal(await nameNow(id), null, 'registry unreachable: the DID alone');
     world.gateway.state.tirDown = false;
-    assert.equal((await w.wallet.credentials.refreshStatus(accepted.credentialId) as { status: string }).status, 'valid');
+    const valid = await w.wallet.credentials.refreshStatus(id);
+    assert.deepEqual([valid.ok && valid.status, valid.ok && valid.issuerDisplayName], ['valid', NAME]);
+    assert.equal(await nameNow(id), NAME);
 
     world.gateway.state.down = true;
     world.clock.advance(61); // past the resolver's cache of the DID document
-    const down = await w.wallet.credentials.refreshStatus(accepted.credentialId);
-    assert.deepEqual([down.ok && down.status, down.ok && codeAt(down.checks, 'did_resolution')], ['unknown', 'DID_RESOLUTION_UNAVAILABLE']);
+    const down = await w.wallet.credentials.refreshStatus(id);
+    assert.deepEqual([down.ok && down.status, down.ok && codeAt(down.checks, 'did_resolution'), down.ok && down.issuerDisplayName], ['unknown', 'DID_RESOLUTION_UNAVAILABLE', null]);
+    assert.equal(await nameNow(id), null, 'CertNet unreachable after a successful check: the last name is not shown');
     world.gateway.state.down = false;
 
-    world.gateway.state.recognition = 'rejected';
-    const rejected = await w.wallet.credentials.refreshStatus(accepted.credentialId);
-    assert.deepEqual([rejected.ok && rejected.status, rejected.ok && codeAt(rejected.checks, 'issuer_trust')], ['invalid', 'ISSUER_NOT_TRUSTED']);
-    assert.equal((await w.wallet.credentials.list())[0]!.status, 'invalid');
+    for (const recognition of ['rejected', 'unrecognized']) {
+      world.gateway.state.recognition = recognition;
+      const refused = await w.wallet.credentials.refreshStatus(id);
+      assert.deepEqual([refused.ok && refused.status, refused.ok && codeAt(refused.checks, 'issuer_trust'), refused.ok && refused.issuerDisplayName], ['invalid', 'ISSUER_NOT_TRUSTED', null], recognition);
+      assert.equal((await w.wallet.credentials.list())[0]!.status, 'invalid', recognition);
+      assert.equal(await nameNow(id), null, recognition);
+    }
   });
 
   test('a stored DID credential re-checked in a wallet without dpki is unknown (nothing checked); with dpki a definitive DID failure stays invalid', async () => {
@@ -355,22 +371,28 @@ describe('not checked yet versus refused', () => {
     // The same key store and vault, the DID path switched off.
     const off = world.newWallet('noble', undefined, world.clock, { keyStore: w.keyStore, vault: w.vault });
     const unchecked = await off.wallet.credentials.refreshStatus(id);
-    assert.deepEqual([unchecked.ok && unchecked.status, unchecked.ok && codeAt(unchecked.checks, 'did_resolution')], ['unknown', 'DID_RESOLUTION_FAILED']);
+    assert.deepEqual([unchecked.ok && unchecked.status, unchecked.ok && codeAt(unchecked.checks, 'did_resolution'), unchecked.ok && unchecked.issuerDisplayName], ['unknown', 'DID_RESOLUTION_FAILED', null]);
     assert.equal(w.rows.get(id)!.status_cache, 'unavailable');
+    const calls = world.gateway.state.calls.length;
+    const details = await off.wallet.credentials.get(id);
+    assert.deepEqual([details.ok, details.ok && details.credential.issuerDid, details.ok && details.credential.issuerDisplayName], [true, DID, null]);
+    assert.equal(world.gateway.state.calls.length, calls, 'no gateway request without dpki');
     // A gateway that does not know the DID (404): definitive, so invalid.
     const unknownDid = world.newWallet('noble', undefined, world.clock, { keyStore: w.keyStore, vault: w.vault, dpki: fakeGateway().dpki(world.clock) });
     const failed = await unknownDid.wallet.credentials.refreshStatus(id);
     assert.deepEqual([failed.ok && failed.status, failed.ok && codeAt(failed.checks, 'did_resolution')], ['invalid', 'DID_RESOLUTION_FAILED']);
   });
 
-  test('issuer rejected by the trust registry at receipt: refused as invalid', async () => {
-    const world = await createWorld(listener, { did: {} });
-    world.gateway.state.recognition = 'rejected';
-    const w = world.newDidWallet();
-    const { offer, txCode } = await resolved(world, w);
-    const r = await w.wallet.offers.accept(offer, { txCode });
-    assert.deepEqual([r.ok, !r.ok && r.code, !r.ok && r.retryable, !r.ok && codeAt(r.checks, 'issuer_trust')], [false, 'CREDENTIAL_INVALID', false, 'ISSUER_NOT_TRUSTED']);
-    assert.deepEqual([w.rows.size, w.secrets.size], [0, 0]);
+  test('issuer rejected or unrecognized by the trust registry at receipt: refused as invalid, not retryable', async () => {
+    for (const recognition of ['rejected', 'unrecognized']) {
+      const world = await createWorld(listener, { did: {} });
+      world.gateway.state.recognition = recognition;
+      const w = world.newDidWallet();
+      const { offer, txCode } = await resolved(world, w);
+      const r = await w.wallet.offers.accept(offer, { txCode });
+      assert.deepEqual([r.ok, !r.ok && r.code, !r.ok && r.retryable, !r.ok && codeAt(r.checks, 'issuer_trust')], [false, 'CREDENTIAL_INVALID', false, 'ISSUER_NOT_TRUSTED'], recognition);
+      assert.deepEqual([w.rows.size, w.secrets.size], [0, 0], recognition);
+    }
   });
 });
 
@@ -483,7 +505,9 @@ describe('stored records', () => {
       assert.deepEqual([summary!.issuerUri, summary!.trustPath, summary!.issuerDid], [ISS, 'x509', null]);
       const details = await w.wallet.credentials.get(id);
       assert.deepEqual([details.ok, details.ok && details.credential.issuerName], [true, 'Trường Mẫu (TEST)']);
-      assert.equal((await w.wallet.credentials.refreshStatus(id) as { status: string }).status, 'valid');
+      assert.equal(details.ok && 'issuerDisplayName' in details.credential, false, 'X.509 details keep their shape');
+      const refreshed = await w.wallet.credentials.refreshStatus(id);
+      assert.deepEqual([refreshed.ok && refreshed.status, 'issuerDisplayName' in refreshed], ['valid', false], 'X.509 re-check keeps its shape');
     }
   });
 

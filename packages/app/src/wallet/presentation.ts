@@ -10,7 +10,7 @@ import {
 } from '@identra/sdk-core';
 import { encryptJwe, type JweEnc } from '../jwe.js';
 import type { WalletContext } from './context.js';
-import { issuerNameOf, trustPathOf } from './credentials.js';
+import { issuerNamesOf, trustPathOf } from './credentials.js';
 import { CredentialVaultError } from '../credential-vault.js';
 import { Fail, keyFailureCode, vaultFailureCode, WalletErrorCodes as C, type WalletErrorCode, type WalletFailure } from './errors.js';
 import { guardFetch, httpsOrigin, PROTOCOL_MAX_BYTES, PROTOCOL_TIMEOUT_MS, WalletFetchError } from './fetch.js';
@@ -49,6 +49,8 @@ export interface PresentationMatch {
   /** As in CredentialSummary: `did` with the issuer's DID for a credential of the DID trust path (ADR-0020). */
   trustPath: 'x509' | 'did';
   issuerDid: string | null;
+  /** DID path only, as in CredentialDetails: the CertNet trust registry name from a check made at this resolve, or null. Always with the DID. */
+  issuerDisplayName?: string | null;
   /** The claim sets this credential can satisfy, in the verifier's order of preference. */
   claimSets: { index: number; claims: string[] }[];
 }
@@ -282,7 +284,7 @@ export function createPresentations(ctx: WalletContext) {
     for (let i = 0; i < held.length; i++) {
       if (satisfied[i]!.length === 0) continue;
       out.push({
-        credentialId: held[i]!.id, vct: held[i]!.vct, issuerName: await issuerNameOf(ctx, held[i]!.compact), ...held[i]!.path,
+        credentialId: held[i]!.id, vct: held[i]!.vct, ...(await issuerNamesOf(ctx, held[i]!.compact, held[i]!.path.trustPath)), ...held[i]!.path,
         claimSets: satisfied[i]!.map((index) => ({ index, claims: [...claimSets[index]!] })),
       });
     }
