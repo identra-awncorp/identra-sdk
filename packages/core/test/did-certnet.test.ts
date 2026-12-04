@@ -476,12 +476,44 @@ describe('sanitizeIssuerDisplayName (ADR-0020 decision 13)', () => {
       const c = String.fromCodePoint(cp);
       for (const v of [`Trường${c}Mẫu`, `${c}Trường`, `Trường${c}`]) assert.equal(f(v), null, `U+${cp.toString(16)} in ${JSON.stringify(v)}`);
     }
-    // Neighbours of those ranges, not in the rule, stay.
-    for (const cp of [0x20, 0xa0, 0xa1, 0x061b, 0x061d, 0x200a, 0x2010, 0x202f, 0x2070, 0xfefe, 0xff01]) {
+    // Neighbours of those ranges, not in the rule, stay (U+FEFE, unassigned, is refused by the name's own rule).
+    for (const cp of [0x20, 0xa0, 0xa1, 0x061b, 0x061d, 0x200a, 0x2010, 0x202f, 0x2070, 0xfefc, 0xff01]) {
       const v = `A${String.fromCodePoint(cp)}B`;
       assert.equal(f(v), v, `U+${cp.toString(16)}`);
     }
     assert.equal(f('Đại học Quốc gia Hà Nội — 東京大学 & جامعة "A"'), 'Đại học Quốc gia Hà Nội — 東京大学 & جامعة "A"');
+  });
+
+  test('also no name: format, private-use, unassigned and default-ignorable code points, blank fillers, stacked combining marks', () => {
+    const refused = [
+      0x2061, 0x2062, 0x2063, 0x2064, 0x206a, 0x206f, 0x180e, 0xfff9, 0xfffa, 0xfffb, 0x1d173, 0x0600, 0x110bd, // Cf
+      0x034f, 0xfe00, 0xfe0f, 0xe0100, 0x17b4, // default-ignorable: grapheme joiner, variation selectors, Khmer vowel
+      0x3164, 0x115f, 0x1160, 0xffa0, 0x2800, // render blank
+      0xe000, 0xf8ff, 0xf0000, 0x10fffd, // Co
+      0x0378, 0xfdd0, 0xffff, 0x1fffe, 0xe0080, // Cn
+      0xd800, 0xdfff, // a lone surrogate
+    ];
+    for (const cp of refused) {
+      const c = String.fromCodePoint(cp);
+      for (const v of [`Trường${c}Mẫu`, `${c}Trường`, `Trường${c}`, c]) assert.equal(f(v), null, `U+${cp.toString(16)} in ${JSON.stringify(v)}`);
+    }
+    // Combining marks: at most 3 in a row after NFC (a decomposed Vietnamese letter composes to none).
+    assert.equal(f('q\u0301\u0302\u0303'), 'q\u0301\u0302\u0303', '3 marks (no precomposed q)');
+    assert.equal(f('e\u0302\u0323\u0301\u0300\u0309\u0303'), null, 'counted after NFC: ệ + 4 marks');
+    for (const v of ['q\u0301\u0302\u0303\u0304', `A${'\u0301'.repeat(119)}`, `Trường ${'\u0336'.repeat(4)}`]) assert.equal(f(v), null, JSON.stringify(v));
+    assert.equal(f('A\u0301\u0302\u0303\u0304'), 'Á\u0302\u0303\u0304', 'counted after NFC: Á + 3 marks');
+  });
+
+  test('real Vietnamese names stay usable, typed composed (NFC) or decomposed (NFD)', () => {
+    for (const name of [
+      'Trường Đại học Bách khoa Hà Nội', 'Học viện Kỹ thuật Mật mã', 'Đại học Quốc gia Thành phố Hồ Chí Minh', 'Trường Đại học Kinh tế Quốc dân',
+      'Học viện Công nghệ Bưu chính Viễn thông', 'Trường Đại học Y Dược Huế', 'Trường Đại học Sư phạm Kỹ thuật Vĩnh Long', 'Trường THPT chuyên Lê Hồng Phong',
+      'Ỷ Lạc, Ữ Ựa, Ẫ Ậ Ằ Ẳ Ẵ Ặ ễ ệ ỗ ộ ờ ở ỡ ợ ừ ử ữ ự ỳ ỵ ỷ ỹ', 'Trường Mẫu CertNet (DEMO)', 'Đại học Quốc gia Hà Nội — 東京大学 & جامعة "A"', 'Hangul 한국대학교',
+    ]) {
+      assert.equal(f(name), name, name);
+      const decomposed = name.normalize('NFD');
+      assert.equal(f(decomposed), name, `NFD ${name}`);
+    }
   });
 });
 
