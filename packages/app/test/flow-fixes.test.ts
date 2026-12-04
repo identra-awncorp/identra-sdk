@@ -74,8 +74,7 @@ describe('LG-02: a credential answer lost on the way back', () => {
 describe('LG-07: a share that certainly never left the phone', () => {
   for (const [name, failure] of [
     ['the app says offline (NotSentError)', () => new NotSentError()],
-    ['connection refused (Node)', () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) })],
-    ['name not resolved (Node)', () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) })],
+    ['the app\'s fetch (no redirects) saw the connection refused and says so', () => new NotSentError('connection refused')],
   ] as const) {
     test(`${name}: NETWORK_ERROR notSent, nothing pinned or counted, the same object then sends any offered choice`, async () => {
       const world = await createWorld(listener);
@@ -235,24 +234,31 @@ describe('LG-10: "check again" reads a fresh status list', () => {
 });
 
 describe('security re-review fixes (04/12/2026)', () => {
-  test('F6: only an app NotSentError or Node\'s exact "fetch failed" with a connect-phase cause is "not sent"', async () => {
+  test('F6: only the app\'s own NotSentError is "not sent"; no error code is (a followed redirect fails "refused" after the body was read)', async () => {
     const { notSentFailure } = await import('../dist/wallet/fetch.js');
     const code = (c: string) => Object.assign(new Error(c), { code: c });
     const nodeFailure = (cause: unknown) => Object.assign(new TypeError('fetch failed'), { cause });
     assert.equal(notSentFailure(new NotSentError()), true);
-    assert.equal(notSentFailure(nodeFailure(code('ECONNREFUSED'))), true);
-    assert.equal(notSentFailure(nodeFailure(code('ENOTFOUND'))), true);
-    assert.equal(notSentFailure(nodeFailure(Object.assign(new AggregateError([code('ECONNREFUSED'), code('ECONNREFUSED')]), { code: 'ECONNREFUSED' }))), true);
-    // Not certain: each of these may come after bytes were sent.
-    assert.equal(notSentFailure(nodeFailure(Object.assign(new AggregateError([code('ECONNREFUSED'), code('ECONNRESET')]), { code: 'ECONNREFUSED' }))), false, 'every error of the aggregate, whatever its own code');
-    assert.equal(notSentFailure(Object.assign(new Error('timed out'), { cause: code('ECONNREFUSED') })), false, 'a wrapper keeping an early refusal as cause');
-    assert.equal(notSentFailure(nodeFailure(Object.assign(new Error('x'), { cause: code('ECONNREFUSED') }))), false, 'only the direct cause');
-    assert.equal(notSentFailure(nodeFailure(code('ECONNRESET'))), false);
-    assert.equal(notSentFailure(new TypeError('Failed to fetch')), false);
-    assert.equal(notSentFailure(code('ECONNREFUSED')), false, 'not Node\'s fetch failure');
-    const throwing = new TypeError('fetch failed');
-    Object.defineProperty(throwing, 'cause', { get() { throw new Error('boom'); } });
-    assert.equal(notSentFailure(throwing), false, 'unreadable: may have been sent');
+    for (const e of [nodeFailure(code('ECONNREFUSED')), nodeFailure(code('ENOTFOUND')), nodeFailure(new AggregateError([code('ECONNREFUSED')])), code('ECONNREFUSED'), { code: 'ECONNREFUSED' }, new TypeError('Failed to fetch'), 'offline']) {
+      assert.equal(notSentFailure(e), false, JSON.stringify(String(e)));
+    }
+  });
+
+  test('F6 end to end: a verifier that reads the body and redirects to a refused port, with a fetch that follows redirects: pinned, never "not sent"', async () => {
+    const world = await createWorld(listener);
+    const verifier = await world.newVerifier();
+    const w = world.newWallet('noble', fetchWith(async (url, init, send) => {
+      if (init?.method === 'POST' && url.includes('/oid4vp/response/')) {
+        await send(); // the verifier has the body; the redirect's target refuses
+        throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+      }
+      return send();
+    }));
+    const credentialId = await world.issueTo(w);
+    const session = await newSession(verifier);
+    assert.deepEqual(await w.wallet.presentations.submit(await resolveOk(w, session.qr), { credentialId, claimSetIndex: 1 }), { ok: false, code: 'NETWORK_ERROR' });
+    const again = await w.wallet.presentations.resolve(session.qr);
+    assert.ok(!again.ok || again.request.pinned !== null, 'never offered as a fresh request');
   });
 
   test('F2: a resend of a lost credential request answered 503 is kept and sent again; one credential in all', async () => {
@@ -278,4 +284,25 @@ describe('security re-review fixes (04/12/2026)', () => {
     assert.equal((await w.wallet.offers.accept(resolved.offer, { txCode: created.txCode })).ok, true);
     assert.deepEqual([world.issued.length, w.rows.size, w.secrets.size], [1, 1, 1]);
   });
+});
+
+test('F5: a key kept for an unanswered credential request is deleted once its token has ended, at the next resolve, without accept or discard', async () => {
+  const world = await createWorld(listener);
+  const w = world.newWallet('noble', fetchWith(async (url, init, send) => {
+    if (init?.method === 'POST' && url.endsWith('/credential')) {
+      await send();
+      throw new TypeError('socket hang up');
+    }
+    return send();
+  }));
+  const created = await world.offer();
+  const resolved = await w.wallet.offers.resolve(created.offerUri);
+  assert.ok(resolved.ok);
+  assert.equal((await w.wallet.offers.accept(resolved.offer, { txCode: created.txCode })).ok, false);
+  assert.equal(w.secrets.size, 1);
+  await w.wallet.offers.resolve((await world.offer()).offerUri);
+  assert.equal(w.secrets.size, 1, 'still kept while the token lives');
+  world.clock.advance(301);
+  await w.wallet.offers.resolve((await world.offer()).offerUri);
+  assert.equal(w.secrets.size, 0);
 });

@@ -1620,9 +1620,9 @@ Presentation (section 9):
   stays usable for that retry; after a 4xx it is forgotten and a later send signs anew.
   `400 already_answered` → `REQUEST_ANSWERED` (pinned, object forgotten).
 - **Certainly not sent (LG-07).** The app's fetch may throw `NotSentError` (exported) when it KNOWS
-  nothing was sent (the platform reports the device offline before the request is made); Node's
-  `ENOTFOUND`, `EAI_AGAIN` and `ECONNREFUSED` (also inside `cause` / an `AggregateError` of only
-  those) count the same. `submit` then returns `{ ok: false, code: 'NETWORK_ERROR', notSent: true }`:
+  nothing was sent (the platform reports the device offline before the request is made; or, in a
+  fetch that never follows redirects, the name did not resolve or the connection was refused). It is
+  the only signal: no error code counts (see F6 below). `submit` then returns `{ ok: false, code: 'NETWORK_ERROR', notSent: true }`:
   no pin, no send counted, the object stays usable with any offered choice. Every other failure once
   the POST started still pins (M1, ADR-0020). A browser's or React Native's "network request failed"
   is never treated as not sent.
@@ -1650,10 +1650,12 @@ the main checkout), fixed:
   and after `MAX_SAME_AGAIN` (3) repeats.
 - F4: while the token's credential is being issued, the same request again (or one whose `c_nonce`
   the first request took) gets `503`, `Retry-After: 1`, instead of a final `401` / `400 invalid_nonce`.
-- F6: "certainly not sent" is only an app `NotSentError`, or exactly Node's fetch failure (`TypeError`
-  "fetch failed") whose DIRECT `cause` is `ENOTFOUND` / `EAI_AGAIN` / `ECONNREFUSED` or an
-  `AggregateError` of only those; nothing deeper in a cause chain; an unreadable property is "may
-  have been sent".
+- F6: "certainly not sent" is only the app's own `NotSentError`. Error codes such as `ECONNREFUSED`
+  were dropped: a fetch that follows a redirect fails "connection refused" on the redirect's target
+  after the verifier read the body (PoC), and only the app's fetch knows whether it follows redirects.
+- F1 (also): of concurrent responses, a loser that finds no accepted body yet gets the same `503`.
+- F5: a key kept for an unanswered credential request is deleted at the next `resolve` / `accept`
+  once its token has ended, even if that offer is never touched again.
 - LG-02 (re-walk D2): `accept` asks the CertNet trust registry again right before the token request
   (the PIN) for a DID issuer: `ISSUER_NOT_TRUSTED` (not retryable) or `TRUST_LIST_UNAVAILABLE`
   (retryable), `codeRedeemed: false`, nothing sent.

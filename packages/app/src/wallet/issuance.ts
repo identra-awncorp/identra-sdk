@@ -261,6 +261,20 @@ async function keyStoreCall<T>(call: () => Promise<T>): Promise<T> {
 }
 
 export function createIssuance(ctx: WalletContext) {
+  /**
+   * Keys kept for an unanswered credential request (state.unanswered), with the end of their token:
+   * an offer the app never touches again would otherwise keep its key for good (review F5). Swept at
+   * every resolve and accept; consumed, discarded or handed over keys leave the map.
+   */
+  const kept = new Map<string, number>();
+  const sweep = async () => {
+    const now = ctx.clock.now().getTime();
+    for (const [keyId, until] of kept) {
+      if (now < until) continue;
+      kept.delete(keyId);
+      await ctx.keyStore.delete(keyId).catch(() => {});
+    }
+  };
   /** Network access of one offer: its origin only. */
   const depsFor = (origin: string): LibraryDeps => ({
     fetch: guardFetch(ctx.fetch, { allow: (_url, o) => o === origin, maxBytes: PROTOCOL_MAX_BYTES, timeoutMs: PROTOCOL_TIMEOUT_MS }),
@@ -336,7 +350,10 @@ export function createIssuance(ctx: WalletContext) {
     await state.queue.catch(() => {});
     if (state.received) await ctx.keyStore.delete(state.received.keyId).catch(() => {});
     if (state.unverified) await ctx.keyStore.delete(state.unverified.keyId).catch(() => {});
-    if (state.unanswered) await ctx.keyStore.delete(state.unanswered.keyId).catch(() => {});
+    if (state.unanswered) {
+      kept.delete(state.unanswered.keyId);
+      await ctx.keyStore.delete(state.unanswered.keyId).catch(() => {});
+    }
     state.received = null;
     state.unverified = null;
     state.unanswered = null;
@@ -344,6 +361,7 @@ export function createIssuance(ctx: WalletContext) {
   }
 
   async function resolve(qrText: string): Promise<{ ok: true; offer: ResolvedOffer } | WalletFailure> {
+    await sweep();
     try {
       const offerUri = offerUriOf(qrText);
       const origin = httpsOrigin(offerUri)!;
@@ -416,6 +434,7 @@ export function createIssuance(ctx: WalletContext) {
   async function accept(offer: ResolvedOffer, input: { txCode?: string } = {}): Promise<AcceptResult> {
     const state = offers.get(offer);
     if (!state) throw new TypeError('offer must come from wallet.offers.resolve');
+    await sweep();
     const run = state.queue.then(() => attempt(state, input.txCode)).then((r): AcceptResult => (r.ok ? r : { ...r, codeRedeemed: state.codeUsed }));
     state.queue = run.catch(() => {});
     return run;
@@ -428,6 +447,7 @@ export function createIssuance(ctx: WalletContext) {
     if (!tokenUsable(state)) {
       state.token = null;
       if (state.unanswered) {
+        kept.delete(state.unanswered.keyId);
         await ctx.keyStore.delete(state.unanswered.keyId).catch(() => {});
         state.unanswered = null;
       }
@@ -460,6 +480,7 @@ export function createIssuance(ctx: WalletContext) {
     // issuer answers it with the credential it may already have issued (LG-02), never a second one.
     const again = state.unanswered;
     state.unanswered = null;
+    if (again) kept.delete(again.keyId);
     if (!again) {
       try {
         state.nonce ??= await library(() => requestNonce(state.session, deps));
@@ -501,6 +522,7 @@ export function createIssuance(ctx: WalletContext) {
         else if ((failureOf(e).code === 'NETWORK_ERROR' || again) && tokenUsable(state)) {
           // A resend answered 503 stays a resend: the issuer may hold the credential (review F2), or be issuing it (F4).
           state.unanswered = { keyId, publicJwk, proof: sent };
+          kept.set(keyId, state.token!.expiresAt);
           keyHandedOver = true;
         }
         throw new Fail(failureOf(e).code);

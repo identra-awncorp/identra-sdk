@@ -181,6 +181,12 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
    * any other body 400 ALREADY_ANSWERED. Null when no response finalised this request (unknown,
    * expired, cancelled, or ended by TOO_MANY_ATTEMPTS): the caller's 400 invalid_request. Counts nothing.
    */
+  /** 503 Retry-After 1: the request is being made final this very moment; the same body again then gets 200 or already_answered (review F1). */
+  const retryShortly = (sessionId: string): HandledResponse => {
+    const r = oauthError(503, 'temporarily_unavailable', 'the request is being answered; try again shortly');
+    return { response: { ...r, headers: { ...r.headers, 'Retry-After': '1' } }, outcome: { sessionId, final: false } };
+  };
+
   async function answeredBefore(requestId: string, req: HttpRequest): Promise<HandledResponse | null> {
     const accepted = ID.test(requestId) ? await read<AcceptedRecord>(key('accepted', requestId)) : null;
     if (!accepted) return null;
@@ -336,8 +342,7 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
         // Being made final this very moment (the open marker is taken, the accepted body not written
         // yet): try again in a second rather than a 400 the wallet would take as final (review F1).
         if (before || !request || request.expiresAt <= now.getTime()) return before;
-        const r = oauthError(503, 'temporarily_unavailable', 'the request is being answered; try again shortly');
-        return { response: { ...r, headers: { ...r.headers, 'Retry-After': '1' } }, outcome: { sessionId: request.id, final: false } };
+        return retryShortly(request.id);
       }
       // From here every refusal counts against the request (refused): a flood ends the session.
       if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/x-www-form-urlencoded') || req.body.length > MAX_RESPONSE_BYTES) return refused(requestId, request, now, 'MALFORMED');
@@ -353,7 +358,7 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
         // The OpenID4VP error response access_denied, encrypted to this session's key with this
         // request's `state`: only someone who fetched the request object can send it (LG-14).
         if (!(await isDeclined({ response, requestPayload: request.payload, privateJwk }))) return refused(requestId, request, now, 'MALFORMED');
-        if (!(await finalise(requestId, request, 'declined', response))) return (await answeredBefore(requestId, req)) ?? { response: invalid(), outcome: { sessionId: request.id, final: false } };
+        if (!(await finalise(requestId, request, 'declined', response))) return (await answeredBefore(requestId, req)) ?? retryShortly(request.id);
         return { response: jsonResponse(200, {}), outcome: { sessionId: request.id, final: true, ok: false, code: 'ACCESS_DENIED' } };
       }
       // The request object is public: only a response proving possession of the presented
@@ -361,7 +366,7 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
       const result = await evaluate(presentation, request, now);
       if ('refused' in result) return refused(requestId, request, now, result.refused);
       // Exactly once: of concurrent responses only the one that takes the open marker is stored.
-      if (!(await finalise(requestId, request, result, response))) return (await answeredBefore(requestId, req)) ?? { response: invalid(), outcome: { sessionId: request.id, final: false } };
+      if (!(await finalise(requestId, request, result, response))) return (await answeredBefore(requestId, req)) ?? retryShortly(request.id);
       const code = result.checks.find((c) => !c.ok)?.code ?? undefined;
       return { response: jsonResponse(200, {}), outcome: { sessionId: request.id, final: true, ok: result.ok, ...(code ? { code } : {}) } };
     },

@@ -23,9 +23,10 @@ export class WalletFetchError extends Error {
 
 /**
  * What the app's fetch throws when it knows that nothing was sent: the platform reports the device
- * offline before the request is made, or the like. Throw it only when that is CERTAIN: a request
- * that may have reached the server must fail with any other error (LG-07; the M1 rule of ADR-0020
- * pins a presentation whenever it may have arrived).
+ * offline before the request is made; or, in a fetch that never follows redirects, the name did not
+ * resolve or the connection was refused. Throw it only when that is CERTAIN: a request that may have
+ * reached the server must fail with any other error (LG-07; the M1 rule of ADR-0020 pins a
+ * presentation whenever it may have arrived).
  */
 export class NotSentError extends Error {
   constructor(message = 'not sent: the device is offline') {
@@ -34,32 +35,15 @@ export class NotSentError extends Error {
   }
 }
 
-/** Node's codes for failures before a connection exists: name resolution, or the connection refused. */
-const NOT_CONNECTED = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
-
-/** A connect-phase error of Node: its code is one of NOT_CONNECTED, or it is an AggregateError (happy eyeballs) of only such errors. */
-function notConnected(x: unknown): boolean {
-  if (typeof x !== 'object' || x === null) return false;
-  const { code, errors } = x as { code?: unknown; errors?: unknown };
-  if (Array.isArray(errors)) return errors.length > 0 && errors.every((err) => typeof err === 'object' && err !== null && NOT_CONNECTED.has((err as { code?: unknown }).code as string));
-  return typeof code === 'string' && NOT_CONNECTED.has(code);
-}
-
 /**
- * True only for a failure that certainly happened before any byte of the request was sent: a
- * NotSentError thrown by the app's fetch itself, or exactly Node's fetch failure (`TypeError` "fetch
- * failed") whose direct `cause` is a connect-phase error (notConnected). Nothing deeper in a cause
- * chain counts (a wrapper may keep an early refusal as the cause of a later failure), and a property
- * that cannot be read is "may have been sent". A browser or React Native "network request failed"
- * says nothing either way and is not one (M1, ADR-0020 addendum of 04/12/2026).
+ * True only for a NotSentError thrown by the app's fetch itself: only the app's fetch knows that
+ * nothing was sent (it saw the device offline before sending, or it never follows redirects and saw
+ * the connection refused). An error code seen here proves nothing: a fetch that follows a redirect
+ * fails with "connection refused" on the redirect's target after the verifier read the body (security
+ * re-review F6). Everything else is "may have been sent" (M1, ADR-0020 addendum of 04/12/2026).
  */
 export function notSentFailure(e: unknown): boolean {
-  try {
-    if (e instanceof NotSentError) return true;
-    return e instanceof TypeError && e.message === 'fetch failed' && notConnected((e as { cause?: unknown }).cause);
-  } catch {
-    return false;
-  }
+  return e instanceof NotSentError;
 }
 
 export const PROTOCOL_TIMEOUT_MS = 10_000;

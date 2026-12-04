@@ -189,7 +189,8 @@ describe('responses the verifier refuses (400, nothing stored)', () => {
     const vpo = await presentationOf(w, credentialId, verifier.clientId, po.nonce, world.clock.now());
     const forms = await Promise.all(Array.from({ length: 10 }, async () => `response=${await encryptFor(po, { vp_token: { credential: [vpo] }, state: po.state })}`));
     const statuses = await Promise.all(forms.map((f) => post(other.requestId, f)));
-    assert.deepEqual([statuses.filter((x) => x === 200).length, statuses.filter((x) => x === 400).length], [1, 9]);
+    // The losers: 400 already_answered, or 503 retry-shortly while the winner is still writing (security re-review F1).
+    assert.deepEqual([statuses.filter((x) => x === 200).length, statuses.filter((x) => x === 400 || x === 503).length], [1, 9]);
     assert.deepEqual((await verifier.session(session.id))!.result, result);
     assert.equal(await verifier.requestObject(session.requestId), null, 'no request object once final');
   });

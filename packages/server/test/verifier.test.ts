@@ -194,7 +194,8 @@ describe('which responses finalise a session', () => {
     const s = await w.session();
     const vps = await Promise.all(Array.from({ length: 20 }, () => w.present(s.payload)));
     const statuses = await Promise.all(vps.map((vp) => w.answer(s, { credential: [vp] }).then((r) => r.status)));
-    assert.deepEqual([statuses.filter((x) => x === 200).length, statuses.filter((x) => x === 400).length], [1, 19]);
+    // The losers: 400 already_answered, or 503 retry-shortly while the winner is still writing (review F1).
+    assert.deepEqual([statuses.filter((x) => x === 200).length, statuses.filter((x) => x === 400 || x === 503).length], [1, 19]);
     assert.equal(w.puts.filter((k) => k.includes(':result:')).length, 1);
     assert.equal((await w.verifier.session(s.id))?.status, 'verified');
   });
