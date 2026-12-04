@@ -19,6 +19,26 @@ const summaryOf = (r: CredentialMetadata): CredentialSummary => ({
 export const trustPathOf = (r: Pick<CredentialMetadata, 'issuer_did'>): { trustPath: 'x509' | 'did'; issuerDid: string | null } =>
   typeof r.issuer_did === 'string' ? { trustPath: 'did', issuerDid: r.issuer_did } : { trustPath: 'x509', issuerDid: null };
 
+/**
+ * `dpki` asking the gateway at most once per DID (resolution) and per (DID, type) (trust registry)
+ * for as long as the returned object is used: one call that checks several credentials at once
+ * (presentations.resolve). Every credential is still verified on its own (signature, its own
+ * issuer_trust check); only the identical gateway answer is shared. The answer for (DID, type) is
+ * the one asked at the first credential's `at`: the calls it serves run together, milliseconds apart.
+ */
+export function askingOnce(dpki: NonNullable<WalletContext['dpki']>): NonNullable<WalletContext['dpki']> {
+  const once = <T>(m: Map<string, T>, key: string, ask: () => T): T => {
+    if (!m.has(key)) m.set(key, ask());
+    return m.get(key)!;
+  };
+  const resolutions = new Map<string, ReturnType<typeof dpki.resolver.resolve>>();
+  const answers = new Map<string, ReturnType<typeof dpki.trustRegistry.lookupIssuer>>();
+  return {
+    resolver: { resolve: (did, opts) => once(resolutions, JSON.stringify([did, opts?.versionTime ?? null]), () => dpki.resolver.resolve(did, opts)) },
+    trustRegistry: { lookupIssuer: (did, vct, at) => once(answers, JSON.stringify([did, vct]), () => dpki.trustRegistry.lookupIssuer(did, vct, at)) },
+  };
+}
+
 // Asked nothing: a display name needs the issuer_trust check, not the credential's status.
 const noStatusRequest: StatusChecker = { check: async () => 'unavailable' };
 
@@ -84,7 +104,9 @@ export interface CredentialDetails extends CredentialSummary {
    * DID path only (absent on X.509): the name of `issuerDid` in the CertNet trust registry, from a
    * recognition check made for this call (issuerNamesOf); null when CertNet cannot be reached now,
    * the issuer is not recognised, or there is no usable name. Show it WITH the DID and a note that
-   * the recognising body wrote it on CertNet; with null show the DID alone.
+   * the recognising body wrote it on CertNet; with null show the DID alone. Also absent on the DID
+   * path when `get` was called with `skipIssuerDisplayName: true`: CertNet was not asked, which is not
+   * "no name" (null); the UI must not show that as the DID alone after a check.
    */
   issuerDisplayName?: string | null;
   iat: number;
@@ -108,17 +130,25 @@ export function createCredentials(ctx: WalletContext) {
       return (await ctx.vault.list()).map(summaryOf);
     },
 
-    async get(id: string): Promise<{ ok: true; credential: CredentialDetails } | WalletFailure> {
+    /**
+     * The stored credential with its claims. By default a DID credential's `issuerDisplayName` is
+     * asked of CertNet now (one trust registry request, the DID resolution maybe from cache, each with
+     * its timeout). `skipIssuerDisplayName: true` asks nothing: no gateway request of any kind, and
+     * `issuerDisplayName` is absent (not null) on the DID path; for reading claims. X.509 rows are
+     * the same either way (no gateway request).
+     */
+    async get(id: string, options?: { skipIssuerDisplayName?: boolean }): Promise<{ ok: true; credential: CredentialDetails } | WalletFailure> {
       const opened = await open(id);
       if (!opened.ok) return opened;
       const row = await ctx.vault.getMeta(id);
       if (!row) return { ok: false, code: C.CREDENTIAL_NOT_FOUND };
       const { payload, disclosures } = decodeCredentialUnverified(opened.compact);
+      const { trustPath } = trustPathOf(row);
       return {
         ok: true,
         credential: {
           ...summaryOf(row),
-          ...(await issuerNamesOf(ctx, opened.compact, trustPathOf(row).trustPath)),
+          ...(trustPath === 'did' && options?.skipIssuerDisplayName === true ? { issuerName: null } : await issuerNamesOf(ctx, opened.compact, trustPath)),
           iat: payload['iat'] as number,
           claims: Object.fromEntries(disclosures.map((d) => [d.name, d.value])),
         },

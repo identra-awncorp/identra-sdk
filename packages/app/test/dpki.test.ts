@@ -5,14 +5,17 @@
 // is a FAKE (helpers/world.ts fakeGateway); keys are generated at run time.
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
-import { base64Decode, base64UrlDecode, base64UrlEncode, decodeCredentialUnverified, signJws, utf8Decode, utf8Encode, VCT, type Signer } from '@identra/sdk-core';
+import {
+  base64Decode, base64UrlDecode, base64UrlEncode, createCertNetDidResolver, createCertNetTrustRegistry, decodeCredentialUnverified, issueDiploma, signJws, utf8Decode, utf8Encode, VCT,
+  type EcPublicJwk, type HttpFetch, type Signer,
+} from '@identra/sdk-core';
 import { webCryptoHasher, webCryptoRandom } from '@identra/sdk-core/webcrypto';
 import {
   buildCatalogue, createInMemorySecretStorage, createSoftwareKeyStore, MAX_DID_LENGTH, MAX_PRESENTATION_PINS, MAX_PRESENTATION_SENDS, type ResolvedPresentation, type WalletKeyStore,
 } from '@identra/sdk-app';
 import { matchesDeclaredIssuer, onlyListsUnavailable } from '../dist/wallet/issuance.js';
 import { didIssuerNameOf } from '../dist/wallet/credentials.js';
-import { createWorld, DID, DID_ISS, fakeGateway, ISS, leafSigner, newSession, ORIGIN, startListener, type Handler, type Listener, type World } from './helpers/world.js';
+import { createWorld, DID, DID_ISS, DIPLOMA, fakeGateway, ISS, leafSigner, newDidSigner, newSession, ORIGIN, startListener, type Handler, type Listener, type World } from './helpers/world.js';
 
 let listener: Listener;
 before(async () => (listener = await startListener(47646)));
@@ -533,6 +536,141 @@ describe('stored records', () => {
     w.rows.set(id, row);
     assert.equal(typeof (await w.vault.open(id)), 'string');
     await assert.rejects(w.vault.save({ compact: 'a.b.c~', vct: VCT.diploma, issuer: DID_ISS, issuerDid: 'did:web:x', keyId: 'k' }), TypeError);
+  });
+});
+
+describe('what the issuer names cost: resolve asks CertNet once per (DID, type), all at once; get can skip it', () => {
+  const TIR = '/v1/trust-registry/issuers/';
+  const DIDS = '/v1/dids/';
+  const count = (calls: string[], route: string) => calls.filter((u) => new URL(u).pathname.startsWith(route)).length;
+  const until = async (done: () => boolean) => {
+    while (!done()) await new Promise((r) => setTimeout(r, 2));
+  };
+
+  /** A diploma of OTHER_DID (a second recognised DID issuer on the world's gateway) saved into `w` with its first row's holder key. */
+  async function addOtherIssuerCredential(world: World, w: TestWallet) {
+    const signer = await newDidSigner(OTHER_DID);
+    world.gateway.register(signer);
+    const first = [...w.rows.values()][0]!;
+    const cnfJwk = (decodeCredentialUnverified(await w.vault.open(first.id)).payload['cnf'] as { jwk: EcPublicJwk }).jwk;
+    const compact = await issueDiploma({
+      signer, hasher: webCryptoHasher, random: webCryptoRandom, clock: world.clock, iss: OTHER_DID, cnfJwk, status: { idx: 1, uri: `${DID_ISS}/status/1` }, claims: DIPLOMA,
+    });
+    return w.vault.save({ compact, vct: VCT.diploma, issuer: DID_ISS, issuerDid: OTHER_DID, keyId: first.key_id });
+  }
+
+  /** The same vault and keys behind a fresh DID path (empty resolver cache) whose gateway requests go through `fetch`. */
+  const sameVaultOver = (world: World, w: TestWallet, fetch: HttpFetch) => world.newWallet('noble', undefined, world.clock, {
+    keyStore: w.keyStore, vault: w.vault,
+    dpki: {
+      resolver: createCertNetDidResolver({ gatewayUrl: world.gateway.base, network: 'local', fetch, clock: world.clock }),
+      trustRegistry: createCertNetTrustRegistry({ gatewayUrl: world.gateway.base, network: 'local', fetch }),
+    },
+  });
+
+  test('three DID credentials of one issuer and type: one trust registry request and one DID request for the whole resolve, each match still named', async () => {
+    const world = await createWorld(listener, { did: {} });
+    const w = world.newDidWallet();
+    const ids = [await world.issueTo(w), await world.issueTo(w), await world.issueTo(w)];
+    const fresh = sameVaultOver(world, w, world.gateway.fetch);
+    const verifier = await world.newVerifier();
+    const before = world.gateway.state.calls.length;
+    const r = await fresh.wallet.presentations.resolve((await newSession(verifier)).qr);
+    assert.ok(r.ok, JSON.stringify(r));
+    const calls = world.gateway.state.calls.slice(before);
+    assert.deepEqual([count(calls, TIR), count(calls, DIDS), calls.length], [1, 1, 2], JSON.stringify(calls));
+    assert.deepEqual(r.request.matches.map((m) => [m.credentialId, m.issuerDid, m.issuerName, m.issuerDisplayName]).sort(), ids.map((id) => [id, DID, null, NAME]).sort());
+  });
+
+  test('two issuers: their trust registry lookups are in flight at the same time', async () => {
+    const world = await createWorld(listener, { did: {} });
+    const w = world.newDidWallet();
+    const first = await world.issueTo(w);
+    const other = await addOtherIssuerCredential(world, w);
+    // A registry request is answered only once both are pending (or after 1 s, so a sequential wallet fails instead of hanging).
+    let pending = 0;
+    let maxPending = 0;
+    let release!: () => void;
+    const bothPending = new Promise<void>((r) => (release = r));
+    const timer = setTimeout(release, 1000);
+    const gated: HttpFetch = async (url, init) => {
+      if (!new URL(url).pathname.startsWith(TIR)) return world.gateway.fetch(url, init);
+      maxPending = Math.max(maxPending, ++pending);
+      if (pending === 2) release();
+      await bothPending;
+      return world.gateway.fetch(url, init);
+    };
+    const r = await sameVaultOver(world, w, gated).wallet.presentations.resolve((await newSession(await world.newVerifier())).qr);
+    clearTimeout(timer);
+    assert.ok(r.ok, JSON.stringify(r));
+    assert.equal(maxPending, 2, 'both lookups pending together');
+    assert.deepEqual(r.request.matches.map((m) => [m.credentialId, m.issuerDid, m.issuerDisplayName]).sort(), [[first, DID, NAME], [other, OTHER_DID, NAME]].sort());
+  });
+
+  test('a hanging trust registry: three DID credentials of two issuers cost one timeout for the whole resolve; every match is null, not a name', async () => {
+    const world = await createWorld(listener, { did: {} });
+    const w = world.newDidWallet();
+    await world.issueTo(w);
+    await world.issueTo(w);
+    await addOtherIssuerCredential(world, w);
+    // Registry requests hang until the test lets their timeout pass: every request pending at that moment fails, as requests started together time out together.
+    const hanging: (() => void)[] = [];
+    const tirCalls: string[] = [];
+    const fetch: HttpFetch = (url, init) => {
+      if (!new URL(url).pathname.startsWith(TIR)) return world.gateway.fetch(url, init);
+      tirCalls.push(url);
+      return new Promise((_resolve, reject) => hanging.push(() => reject(new Error(`timed out after ${init?.timeoutMs} ms`))));
+    };
+    const fresh = sameVaultOver(world, w, fetch);
+    const qr = (await newSession(await world.newVerifier())).qr;
+    let settled = false;
+    const resolving = fresh.wallet.presentations.resolve(qr).finally(() => (settled = true));
+    let timeouts = 0;
+    for (;;) {
+      await until(() => settled || hanging.length > 0);
+      if (settled || timeouts === 5) break;
+      timeouts++;
+      hanging.splice(0).forEach((timeOut) => timeOut());
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const r = await resolving;
+    assert.ok(r.ok, JSON.stringify(r));
+    assert.equal(timeouts, 1, 'one timeout, not one per credential or per issuer');
+    assert.equal(tirCalls.length, 2, 'one per (DID, type)');
+    assert.deepEqual(r.request.matches.map((m) => [m.trustPath, 'issuerDisplayName' in m, m.issuerDisplayName]), [['did', true, null], ['did', true, null], ['did', true, null]]);
+  });
+
+  test('get with skipIssuerDisplayName: no request of any kind, the claims, and no issuerDisplayName property; the default get is unchanged', async () => {
+    const world = await createWorld(listener, { did: {} });
+    const w = world.newDidWallet();
+    const id = await world.issueTo(w);
+    const [gateway, http] = [world.gateway.state.calls.length, listener.requests.length];
+    const skipped = await w.wallet.credentials.get(id, { skipIssuerDisplayName: true });
+    assert.deepEqual([world.gateway.state.calls.length, listener.requests.length], [gateway, http], 'nothing asked');
+    assert.ok(skipped.ok);
+    assert.equal('issuerDisplayName' in skipped.credential, false, 'not asked: absent, not null');
+    assert.deepEqual([skipped.credential.trustPath, skipped.credential.issuerDid, skipped.credential.issuerName], ['did', DID, null]);
+
+    const full = await w.wallet.credentials.get(id);
+    assert.ok(full.ok);
+    assert.equal(full.credential.issuerDisplayName, NAME);
+    assert.deepEqual(world.gateway.state.calls.slice(gateway).map((u) => new URL(u).pathname.startsWith(TIR)), [true], 'the default asks the trust registry now (the DID document from the cache)');
+    const { issuerDisplayName, ...rest } = full.credential;
+    void issuerDisplayName;
+    assert.deepEqual(skipped.credential, rest, 'the same answer otherwise');
+    assert.equal(skipped.credential.claims['ho_ten'], DIPLOMA.ho_ten);
+  });
+
+  test('an X.509 credential: skipIssuerDisplayName changes nothing and no gateway is asked either way', async () => {
+    const world = await createWorld(listener);
+    const w = world.newWallet('noble', undefined, world.clock, { dpki: world.gateway.dpki(world.clock) });
+    const id = await world.issueTo(w);
+    const calls = world.gateway.state.calls.length;
+    const skipped = await w.wallet.credentials.get(id, { skipIssuerDisplayName: true });
+    const full = await w.wallet.credentials.get(id);
+    assert.deepEqual(skipped, full);
+    assert.deepEqual([full.ok && full.credential.issuerName, full.ok && 'issuerDisplayName' in full.credential], ['Trường Mẫu (TEST)', false]);
+    assert.equal(world.gateway.state.calls.length, calls);
   });
 });
 

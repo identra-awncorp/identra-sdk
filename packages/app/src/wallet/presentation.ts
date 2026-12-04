@@ -10,7 +10,7 @@ import {
 } from '@identra/sdk-core';
 import { encryptJwe, type JweEnc } from '../jwe.js';
 import type { WalletContext } from './context.js';
-import { issuerNamesOf, trustPathOf } from './credentials.js';
+import { askingOnce, issuerNamesOf, trustPathOf } from './credentials.js';
 import { CredentialVaultError } from '../credential-vault.js';
 import { Fail, keyFailureCode, vaultFailureCode, WalletErrorCodes as C, type WalletErrorCode, type WalletFailure } from './errors.js';
 import { guardFetch, httpsOrigin, PROTOCOL_MAX_BYTES, PROTOCOL_TIMEOUT_MS, WalletFetchError } from './fetch.js';
@@ -49,7 +49,11 @@ export interface PresentationMatch {
   /** As in CredentialSummary: `did` with the issuer's DID for a credential of the DID trust path (ADR-0020). */
   trustPath: 'x509' | 'did';
   issuerDid: string | null;
-  /** DID path only, as in CredentialDetails: the CertNet trust registry name from a check made at this resolve, or null. Always with the DID. */
+  /**
+   * DID path only, as in CredentialDetails: the CertNet trust registry name from this credential's
+   * own check made at this resolve, or null. Always with the DID. The lookups of one resolve run
+   * together and ask CertNet once per DID and per (DID, type).
+   */
   issuerDisplayName?: string | null;
   /** The claim sets this credential can satisfy, in the verifier's order of preference. */
   claimSets: { index: number; claims: string[] }[];
@@ -280,15 +284,15 @@ export function createPresentations(ctx: WalletContext) {
     }
     const satisfied = matchDcql(query, queryId, held);
     if (!satisfied) throw new Fail(C.REQUEST_INVALID);
-    const out: PresentationMatch[] = [];
-    for (let i = 0; i < held.length; i++) {
-      if (satisfied[i]!.length === 0) continue;
-      out.push({
-        credentialId: held[i]!.id, vct: held[i]!.vct, ...(await issuerNamesOf(ctx, held[i]!.compact, held[i]!.path.trustPath)), ...held[i]!.path,
-        claimSets: satisfied[i]!.map((index) => ({ index, claims: [...claimSets[index]!] })),
-      });
-    }
-    return out;
+    const offered = held.flatMap((h, i) => (satisfied[i]!.length === 0 ? [] : [{ h, sets: satisfied[i]! }]));
+    // Names looked up together, CertNet asked once per DID and per (DID, type): a hanging gateway costs
+    // one timeout for the whole request, not one per credential (issuerNamesOf never rejects).
+    const shared = ctx.dpki ? { ...ctx, dpki: askingOnce(ctx.dpki) } : ctx;
+    const names = await Promise.all(offered.map(({ h }) => issuerNamesOf(shared, h.compact, h.path.trustPath)));
+    return offered.map(({ h, sets }, i) => ({
+      credentialId: h.id, vct: h.vct, ...names[i]!, ...h.path,
+      claimSets: sets.map((index) => ({ index, claims: [...claimSets[index]!] })),
+    }));
   }
 
   async function resolve(qrText: string): Promise<{ ok: true; request: ResolvedPresentation } | WalletFailure> {
