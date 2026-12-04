@@ -30,13 +30,14 @@ const SIOP_AUDIENCE = 'https://self-issued.me/v2';
  */
 export const MAX_PRESENTATION_SENDS = 3;
 /**
- * How long a wallet remembers a request it delivered (the 503 above): MAX_REQUEST_SECONDS from the
+ * How long a wallet remembers a request it delivered (any answer but 200, or a POST that failed in
+ * the network, which the verifier may have read): MAX_REQUEST_SECONDS from the
  * first delivery, the longest any request object resolved before that delivery can still be used
  * (exp is at most 600 s after its fetch), so none of them outlives the pin; a request resolved while
  * pinned expires with the pin at the latest.
  */
 const PIN_MS = MAX_REQUEST_SECONDS * 1000;
-/** Requests a wallet remembers at once; when that many are live, a new 503 of that kind is not kept (VERIFIER_ERROR). */
+/** Requests a wallet remembers at once; when that many are live, a new delivery is not pinned (and a 503 of that kind is VERIFIER_ERROR). */
 export const MAX_PRESENTATION_PINS = 32;
 
 export type VerifierIdentity = { trusted: true; ten: string; maToChuc: string } | { trusted: false };
@@ -69,9 +70,10 @@ export interface ResolvedPresentation {
   matches: PresentationMatch[];
   expiresAt: string;
   /**
-   * Non-null when this wallet already delivered a presentation for this request (same verifier
-   * `clientId`, same QR `request_uri`) and the verifier answered that it could not check it
-   * (DID_RESOLUTION_UNAVAILABLE): only `credentialId` with `claimSetIndex` (the same claims) can
+   * Non-null when this wallet already sent a presentation for this request (same verifier
+   * `clientId`, same QR `request_uri`) and did not get a 200 back: the verifier answered that it
+   * could not check it (DID_RESOLUTION_UNAVAILABLE), answered anything else (VERIFIER_ERROR), or
+   * the connection failed after the POST started (NETWORK_ERROR); it may hold the presentation. Only `credentialId` with `claimSetIndex` (the same claims) can
    * be sent; `sends` is how many times it was sent. Show the locked "try again" screen. As of the
    * resolve: `submit` enforces the pin as it is at the time it is called.
    */
@@ -370,11 +372,12 @@ export function createPresentations(ctx: WalletContext) {
    * so a second submit (or a decline afterwards) is REQUEST_INVALID. A failure before sending
    * (biometric prompt cancelled, untrusted verifier refused, storage) leaves it usable, and so does
    * DID_RESOLUTION_UNAVAILABLE with `delivered: true`: the verifier received the presentation but
-   * could not check a DID-path credential now and kept the session open. The request is then pinned
-   * to what was sent, in this wallet instance, for every object `resolve` returns for it (same
-   * client_id and request_uri) for PIN_MS: a retry re-signs a fresh presentation of the same
-   * credential and claims; any other choice is REQUEST_INVALID, forgets that object and sends
-   * nothing. At most MAX_PRESENTATION_SENDS sends per request in all, one at a time.
+   * could not check a DID-path credential now and kept the session open. The request is pinned to
+   * what was sent after that answer and after any other failure once the POST started (any status
+   * but 200, NETWORK_ERROR: the verifier may have it), in this wallet instance, for every object
+   * `resolve` returns for it (same client_id and request_uri) for PIN_MS: a retry re-signs a fresh
+   * presentation of the same credential and claims; any other choice is REQUEST_INVALID, forgets
+   * that object and sends nothing. At most MAX_PRESENTATION_SENDS sends per request in all, one at a time.
    */
   async function submit(
     resolved: ResolvedPresentation,
@@ -429,13 +432,14 @@ export function createPresentations(ctx: WalletContext) {
         method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `response=${encodeURIComponent(jwe)}`, maxBytes: 16_384,
       });
       if (r.status === 200) return { ok: true };
+      // Any other answer: the verifier has the presentation, whatever it says. The request is pinned
+      // to what it received (even when the object is not kept), so a reopened QR cannot ask for more.
+      const held = pin ?? newPin(s, choice);
       // The verifier could not look the issuer up now (sdk-server ISSUER_REGISTRY_UNAVAILABLE): it
       // checked nothing and kept the session open. Only a DID-path credential in a wallet with the
       // DID path can be "not checked because of CertNet"; for anything else this answer is the
-      // verifier's error like any other 503. The request is pinned to what it received (even when
-      // the object is not kept), and kept only when nothing touched it meanwhile.
+      // verifier's error like any other 503. The object is kept only when nothing touched it meanwhile.
       if (r.status === 503 && oauthErrorOf(await r.text()) === 'issuer_registry_unavailable' && ctx.dpki && trustPathOf(row).trustPath === 'did') {
-        const held = pin ?? newPin(s, choice);
         if (held && held.sends < MAX_PRESENTATION_SENDS && sending.get(resolved) === s) {
           requests.set(resolved, s);
           return { ok: false, code: C.DID_RESOLUTION_UNAVAILABLE, delivered: true };
@@ -443,6 +447,9 @@ export function createPresentations(ctx: WalletContext) {
       }
       return fail(C.VERIFIER_ERROR);
     } catch (e) {
+      // Refused before the request left (URL_NOT_ALLOWED) or not: a dropped connection or a timeout
+      // may come after the verifier read the body, so it is pinned like an answer.
+      if (!pin && !(e instanceof WalletFetchError && e.code === 'URL_NOT_ALLOWED')) newPin(s, choice);
       const code: ErrorCode = e instanceof WalletFetchError && e.code !== 'ISSUER_ERROR' ? e.code : C.VERIFIER_ERROR;
       return fail(code as WalletErrorCode);
     } finally {

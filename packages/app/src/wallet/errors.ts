@@ -50,7 +50,11 @@ export const WalletErrorCodes = Object.freeze({
   CERT_EXPIRED: ErrorCodes.CERT_EXPIRED,
   CERT_CONSTRAINT_INVALID: ErrorCodes.CERT_CONSTRAINT_INVALID,
   CERT_KEY_NOT_ALLOWED: ErrorCodes.CERT_KEY_NOT_ALLOWED,
-  /** The verifier answered the response with something other than 200. */
+  /**
+   * The verifier answered the response with something other than 200. Like NETWORK_ERROR from
+   * submit, the verifier may hold the presentation: a new resolve of the same QR is pinned to it
+   * (ResolvedPresentation.pinned).
+   */
   VERIFIER_ERROR: ErrorCodes.VERIFIER_ERROR,
   /**
    * submit, with `delivered: true`: the verifier received the presentation of a DID-path credential

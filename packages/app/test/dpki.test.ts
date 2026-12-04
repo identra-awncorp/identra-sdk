@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import {
-  base64Decode, base64UrlDecode, base64UrlEncode, createCertNetDidResolver, createCertNetTrustRegistry, decodeCredentialUnverified, issueDiploma, signJws, utf8Decode, utf8Encode, VCT,
+  base64Decode, base64UrlDecode, base64UrlEncode, createCertNetDidResolver, createMappedFetch, createCertNetTrustRegistry, decodeCredentialUnverified, issueDiploma, signJws, utf8Decode, utf8Encode, VCT,
   type EcPublicJwk, type HttpFetch, type Signer,
 } from '@identra/sdk-core';
 import { webCryptoHasher, webCryptoRandom } from '@identra/sdk-core/webcrypto';
@@ -14,8 +14,8 @@ import {
   buildCatalogue, createInMemorySecretStorage, createSoftwareKeyStore, MAX_DID_LENGTH, MAX_PRESENTATION_PINS, MAX_PRESENTATION_SENDS, type ResolvedPresentation, type WalletKeyStore,
 } from '@identra/sdk-app';
 import { matchesDeclaredIssuer, onlyListsUnavailable } from '../dist/wallet/issuance.js';
-import { didIssuerNameOf } from '../dist/wallet/credentials.js';
-import { createWorld, DID, DID_ISS, DIPLOMA, fakeGateway, ISS, leafSigner, newDidSigner, newSession, ORIGIN, startListener, type Handler, type Listener, type World } from './helpers/world.js';
+import { askingOnce, didIssuerNameOf } from '../dist/wallet/credentials.js';
+import { createWorld, DID, DID_ISS, DIPLOMA, fakeGateway, ISS, leafSigner, newDidSigner, newSession, nodeHttpFetch, ORIGIN, startListener, type Handler, type Listener, type World } from './helpers/world.js';
 
 let listener: Listener;
 before(async () => (listener = await startListener(47646)));
@@ -582,6 +582,22 @@ describe('what the issuer names cost: resolve asks CertNet once per (DID, type),
     assert.deepEqual(r.request.matches.map((m) => [m.credentialId, m.issuerDid, m.issuerName, m.issuerDisplayName]).sort(), ids.map((id) => [id, DID, null, NAME]).sort());
   });
 
+  test('askingOnce: one DID, two types: two trust registry lookups, each type keeps its own answer (recognised for one, not the other)', async () => {
+    const OTHER_VCT = 'https://identra.example/vct/chung-chi-khac';
+    const asked: string[] = [];
+    const inner = {
+      resolver: { resolve: async () => { throw new Error('not asked here'); } },
+      trustRegistry: {
+        lookupIssuer: async (did: string, vct: string) => (asked.push(`${did} ${vct}`), vct === VCT.diploma ? { trusted: true as const, displayName: NAME } : { trusted: false as const, detail: 'not for this type' }),
+      },
+    };
+    const once = askingOnce(inner as unknown as Parameters<typeof askingOnce>[0]);
+    const at = new Date();
+    const answers = await Promise.all([VCT.diploma, OTHER_VCT, VCT.diploma, OTHER_VCT].map((vct) => once.trustRegistry.lookupIssuer(DID, vct, at)));
+    assert.deepEqual(asked.sort(), [`${DID} ${OTHER_VCT}`, `${DID} ${VCT.diploma}`].sort());
+    assert.deepEqual(answers.map((a) => (a.trusted ? a.displayName : null)), [NAME, null, NAME, null], 'the name only on the recognised type');
+  });
+
   test('two issuers: their trust registry lookups are in flight at the same time', async () => {
     const world = await createWorld(listener, { did: {} });
     const w = world.newDidWallet();
@@ -966,5 +982,88 @@ describe('a delivered request stays pinned in the wallet, whatever object resolv
     assert.equal(posts.length, MAX_PRESENTATION_PINS + 1);
     world.clock.advance(600);
     assert.deepEqual(await w.wallet.presentations.submit(await resolvedRequest(w, verifier), choice), UNAVAILABLE);
+  });
+});
+
+describe('any failure once the POST started pins the request too (M1): the verifier may hold the presentation', () => {
+  const json = (status: number, error: string) => async () => ({ status, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error, error_description: 'x' }) });
+  /** The wallet's fetch, delivering every response POST to the verifier and then failing as `drop` says (connection lost, or the app's fetch timing out). */
+  const failingAfterDelivery = (drop: 'drop' | 'timeout'): HttpFetch => {
+    const inner = createMappedFetch(nodeHttpFetch, { [ORIGIN]: listener.localOrigin });
+    return async (url, init) => {
+      const r = await inner(url, init);
+      if (init?.method !== 'POST' || !url.includes('/oid4vp/response/')) return r;
+      throw drop === 'drop' ? new TypeError('socket hang up') : new DOMException('The operation was aborted', 'AbortError');
+    };
+  };
+  const NETWORK = { ok: false, code: 'NETWORK_ERROR' };
+  const cases: { name: string; did: boolean; answer?: Handler; drop?: 'drop' | 'timeout'; result: unknown }[] = [
+    { name: 'X.509, 500', did: false, answer: json(500, 'server_error'), result: VERIFIER_ERROR },
+    { name: 'X.509, 503 issuer_registry_unavailable', did: false, answer: async () => REGISTRY_DOWN, result: VERIFIER_ERROR },
+    { name: 'X.509, 400', did: false, answer: json(400, 'invalid_request'), result: VERIFIER_ERROR },
+    { name: 'DID, 500', did: true, answer: json(500, 'server_error'), result: VERIFIER_ERROR },
+    { name: 'DID, 503 of another kind', did: true, answer: json(503, 'temporarily_unavailable'), result: VERIFIER_ERROR },
+    { name: 'X.509, connection dropped after the body was written', did: false, drop: 'drop', result: NETWORK },
+    { name: 'DID, timeout after the body was written', did: true, drop: 'timeout', result: NETWORK },
+  ];
+  for (const c of cases) {
+    test(`${c.name}: reopening the same QR is pinned to the selection sent; another claim set is REQUEST_INVALID and sends nothing; at most ${MAX_PRESENTATION_SENDS} sends`, async () => {
+      const world = await createWorld(listener, c.did ? { did: {} } : {});
+      const fetch = c.drop ? failingAfterDelivery(c.drop) : undefined;
+      const w = world.newWallet('noble', fetch, world.clock, c.did ? { dpki: world.gateway.dpki(world.clock) } : {});
+      const credentialId = await world.issueTo(w);
+      const verifier = await world.newVerifier({ dpki: true });
+      const { qr } = await fixedQr(verifier);
+      const posts: string[] = [];
+      if (c.answer) {
+        const answer = c.answer;
+        listener.routes.set('POST /oid4vp/response/*', async (req) => (posts.push(req.body), answer(req)));
+      } else {
+        const inner = listener.routes.get('POST /oid4vp/response/*')!;
+        listener.routes.set('POST /oid4vp/response/*', async (req) => (posts.push(req.body), inner(req)));
+      }
+      const narrow = { credentialId, claimSetIndex: 1 };
+      const broad = { credentialId, claimSetIndex: 0 };
+      const first = await resolveQr(w, qr);
+      assert.equal(first.matches[0]!.trustPath, c.did ? 'did' : 'x509');
+      assert.equal(first.pinned, null);
+      assert.deepEqual(await w.wallet.presentations.submit(first, narrow), c.result);
+      assert.deepEqual(await w.wallet.presentations.submit(first, narrow), INVALID, 'that object is answered');
+      // The reviewer's scenario: the same QR reopened with the broad claim set.
+      for (let i = 0; i < 4; i++) {
+        const again = await resolveQr(w, qr);
+        assert.deepEqual(again.pinned, { ...narrow, sends: 1 }, `reopen ${i}`);
+        assert.deepEqual(await w.wallet.presentations.submit(again, broad), INVALID, `reopen ${i}`);
+      }
+      assert.equal(posts.length, 1, 'nothing sent with the broad claim set');
+      for (let i = 2; i <= MAX_PRESENTATION_SENDS; i++) assert.deepEqual(await w.wallet.presentations.submit(await resolveQr(w, qr), narrow), c.result, `send ${i}`);
+      assert.deepEqual(await w.wallet.presentations.resolve(qr), INVALID, 'used up');
+      assert.equal(posts.length, MAX_PRESENTATION_SENDS);
+      assert.equal(new Set(posts.map((b) => b.length)).size, 1, 'the same claims each time');
+    });
+  }
+
+  test('a failure certainly before the POST pins nothing: key failure, expired request', async () => {
+    const world = await createWorld(listener, { did: {} });
+    const keyStore = createSoftwareKeyStore({ secrets: createInMemorySecretStorage(), random: webCryptoRandom });
+    let failKey = false;
+    const w = world.newDidWallet({ keyStore: { ...keyStore, signer: (id) => (failKey ? Promise.reject(new Error('no key')) : keyStore.signer(id)) } });
+    const credentialId = await world.issueTo(w);
+    const verifier = await world.newVerifier({ dpki: true });
+    const { qr } = await fixedQr(verifier);
+    const posts: string[] = [];
+    listener.routes.set('POST /oid4vp/response/*', async (req) => (posts.push(req.body), json(500, 'server_error')()));
+    failKey = true;
+    assert.deepEqual(await w.wallet.presentations.submit(await resolveQr(w, qr), { credentialId, claimSetIndex: 1 }), { ok: false, code: 'STORAGE_ERROR' });
+    failKey = false;
+    const late = await resolveQr(w, qr);
+    world.clock.advance(3600);
+    assert.deepEqual(await w.wallet.presentations.submit(late, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_EXPIRED' });
+    world.clock.advance(-3600);
+    const fresh = await resolveQr(w, qr);
+    assert.equal(fresh.pinned, null);
+    assert.equal(posts.length, 0);
+    assert.deepEqual(await w.wallet.presentations.submit(fresh, { credentialId, claimSetIndex: 0 }), VERIFIER_ERROR, 'the broad set is still free: nothing was sent');
+    assert.deepEqual((await resolveQr(w, qr)).pinned, { credentialId, claimSetIndex: 0, sends: 1 });
   });
 });

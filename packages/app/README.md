@@ -45,7 +45,12 @@ wallet used in Node end-to-end tests. Pure JavaScript on `@noble/curves`, `@nobl
   `MAX_PRESENTATION_PINS` (32) pins are held at once. The memory is in the wallet instance only:
   after a restart the same QR resolves unpinned; to keep the lock across restarts, use the sharing
   history record (QR `request_uri`, verifier, credential, claim set, time). The same 503 for an
-  X.509 credential, or in a wallet without `dpki`, is `VERIFIER_ERROR`.
+  X.509 credential, or in a wallet without `dpki`, is `VERIFIER_ERROR`. Any failure once the POST
+  started pins the request in the same way, since the verifier may hold the presentation: any status
+  but 200 (`VERIFIER_ERROR`, on either trust path) and a dropped connection or timeout
+  (`NETWORK_ERROR`). The object is then not kept, but the next `resolve` of the same QR returns
+  `pinned` and only the same choice can be sent. Failures before the POST (request invalid or
+  expired, user cancelled, key or vault failure) pin nothing.
 
 ## What the app provides
 
