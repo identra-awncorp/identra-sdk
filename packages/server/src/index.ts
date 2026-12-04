@@ -20,6 +20,7 @@ export { generateIssuerKeys, type IssuerKeys } from './issuance/keys.js';
 export {
   createCredentialIssuer,
   CREDENTIAL_CONFIGURATIONS,
+  MAX_SAME_AGAIN,
   MAX_TX_CODE_ATTEMPTS,
   NONCE_SECONDS,
   OFFER_SECONDS,

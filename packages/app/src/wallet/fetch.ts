@@ -37,21 +37,29 @@ export class NotSentError extends Error {
 /** Node's codes for failures before a connection exists: name resolution, or the connection refused. */
 const NOT_CONNECTED = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
 
+/** A connect-phase error of Node: its code is one of NOT_CONNECTED, or it is an AggregateError (happy eyeballs) of only such errors. */
+function notConnected(x: unknown): boolean {
+  if (typeof x !== 'object' || x === null) return false;
+  const { code, errors } = x as { code?: unknown; errors?: unknown };
+  if (Array.isArray(errors)) return errors.length > 0 && errors.every((err) => typeof err === 'object' && err !== null && NOT_CONNECTED.has((err as { code?: unknown }).code as string));
+  return typeof code === 'string' && NOT_CONNECTED.has(code);
+}
+
 /**
  * True only for a failure that certainly happened before any byte of the request was sent: a
- * NotSentError, or (Node's fetch) a cause chain ending in ENOTFOUND, EAI_AGAIN or ECONNREFUSED, for
- * an AggregateError every one of its errors. A browser or React Native "network request failed"
- * says nothing either way and is not one: it stays "may have been sent".
+ * NotSentError thrown by the app's fetch itself, or exactly Node's fetch failure (`TypeError` "fetch
+ * failed") whose direct `cause` is a connect-phase error (notConnected). Nothing deeper in a cause
+ * chain counts (a wrapper may keep an early refusal as the cause of a later failure), and a property
+ * that cannot be read is "may have been sent". A browser or React Native "network request failed"
+ * says nothing either way and is not one (M1, ADR-0020 addendum of 04/12/2026).
  */
 export function notSentFailure(e: unknown): boolean {
-  for (let x: unknown = e, depth = 0; typeof x === 'object' && x !== null && depth < 4; depth++) {
-    if (x instanceof NotSentError) return true;
-    const { code, errors, cause } = x as { code?: unknown; errors?: unknown; cause?: unknown };
-    if (typeof code === 'string' && NOT_CONNECTED.has(code)) return true;
-    if (Array.isArray(errors)) return errors.length > 0 && errors.every((err) => notSentFailure(err));
-    x = cause;
+  try {
+    if (e instanceof NotSentError) return true;
+    return e instanceof TypeError && e.message === 'fetch failed' && notConnected((e as { cause?: unknown }).cause);
+  } catch {
+    return false;
   }
-  return false;
 }
 
 export const PROTOCOL_TIMEOUT_MS = 10_000;

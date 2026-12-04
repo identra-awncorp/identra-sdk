@@ -49,6 +49,17 @@ function patchMetadata(name: string, patch: (m: Record<string, unknown>) => void
 /** A wallet whose trust registry recognises every DID: for tests of the rules that come after the recognition asked at resolve (LG-02). */
 const recognisingAll = (world: World) => world.newDidWallet({ dpki: { ...world.gateway.dpki(world.clock), trustRegistry: { lookupIssuer: async () => ({ trusted: true as const, displayName: null }) } } });
 
+/**
+ * A DID wallet whose trust registry answers "recognised" to the two questions asked before the code
+ * is spent (resolve and right before the PIN, LG-02), and asks the world's gateway afterwards: for
+ * tests of what happens at receipt.
+ */
+function recognisedUntilPin(world: World) {
+  const real = world.gateway.dpki(world.clock);
+  let asked = 0;
+  return world.newDidWallet({ dpki: { ...real, trustRegistry: { lookupIssuer: (d, v, a) => (++asked <= 2 ? Promise.resolve({ trusted: true as const, displayName: null }) : real.trustRegistry.lookupIssuer(d, v, a)) } } });
+}
+
 const codeAt = (checks: { id: string; code: string | null }[] | undefined, id: string) => checks?.find((c) => c.id === id)?.code;
 
 /** The verifier's "could not reach CertNet" answer (sdk-server ISSUER_REGISTRY_UNAVAILABLE). */
@@ -283,7 +294,7 @@ test('didIssuerNameOf: the wallet gives a name only with its own sight of a pass
 describe('not checked yet versus refused', () => {
   test('DID unresolvable at receipt: nothing stored, retryable NETWORK_ERROR; the next accept verifies the same credential without asking the issuer again', async () => {
     const world = await createWorld(listener, { did: {} });
-    const w = world.newDidWallet();
+    const w = recognisedUntilPin(world);
     const { offer, txCode } = await resolved(world, w);
     world.gateway.state.down = true;
     const first = await w.wallet.offers.accept(offer, { txCode });
@@ -300,7 +311,7 @@ describe('not checked yet versus refused', () => {
     assert.deepEqual([w.rows.size, w.secrets.size], [1, 1]);
 
     // Abandoned while down: discard deletes the kept key.
-    const w2 = world.newDidWallet();
+    const w2 = recognisedUntilPin(world);
     const second = await resolved(world, w2);
     world.gateway.state.down = true;
     assert.equal((await w2.wallet.offers.accept(second.offer, { txCode: second.txCode })).ok, false);
@@ -360,7 +371,7 @@ describe('not checked yet versus refused', () => {
 
   test('trust registry down at receipt: stored as not checked yet, then valid on a later re-check; rejected or unrecognized later: not valid; gateway down later: unknown. The name only with a passing recognition check, never kept from an earlier one', async () => {
     const world = await createWorld(listener, { did: {} });
-    const w = world.newDidWallet();
+    const w = recognisedUntilPin(world);
     const nameNow = async (id: string) => {
       const d = await w.wallet.credentials.get(id);
       assert.ok(d.ok);
@@ -416,16 +427,37 @@ describe('not checked yet versus refused', () => {
     assert.deepEqual([failed.ok && failed.status, failed.ok && codeAt(failed.checks, 'did_resolution')], ['invalid', 'DID_RESOLUTION_FAILED']);
   });
 
-  test('issuer rejected or unrecognized by the trust registry at receipt (after a resolve that found it recognised): refused as invalid, not retryable', async () => {
+  test('issuer rejected or unrecognized by the trust registry at receipt (recognised at resolve and right before the PIN): refused as invalid, not retryable', async () => {
     for (const recognition of ['rejected', 'unrecognized']) {
       const world = await createWorld(listener, { did: {} });
-      const w = world.newDidWallet();
+      // Recognised for the two questions before the code is spent, withdrawn by the time the credential arrives.
+      const w = recognisedUntilPin(world);
       const { offer, txCode } = await resolved(world, w);
       world.gateway.state.recognition = recognition;
       const r = await w.wallet.offers.accept(offer, { txCode });
       assert.deepEqual([r.ok, !r.ok && r.code, !r.ok && r.retryable, !r.ok && codeAt(r.checks, 'issuer_trust')], [false, 'CREDENTIAL_INVALID', false, 'ISSUER_NOT_TRUSTED'], recognition);
       assert.deepEqual([w.rows.size, w.secrets.size], [0, 0], recognition);
     }
+  });
+
+  test('LG-02 (re-walk D2): recognition withdrawn between the scan and pressing accept: ISSUER_NOT_TRUSTED before the PIN is sent; CertNet silent then: TRUST_LIST_UNAVAILABLE, retryable', async () => {
+    for (const recognition of ['rejected', 'unrecognized']) {
+      const world = await createWorld(listener, { did: {} });
+      const w = world.newDidWallet();
+      const { offer, txCode } = await resolved(world, w);
+      world.gateway.state.recognition = recognition;
+      const before = listener.requests.filter((r) => r.includes('/token')).length;
+      assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'ISSUER_NOT_TRUSTED', retryable: false, codeRedeemed: false }, recognition);
+      assert.equal(listener.requests.filter((r) => r.includes('/token')).length, before, `${recognition}: the PIN was not sent`);
+      assert.equal(world.issued.length, 0);
+    }
+    const world = await createWorld(listener, { did: {} });
+    const w = world.newDidWallet();
+    const { offer, txCode } = await resolved(world, w);
+    world.gateway.state.tirDown = true;
+    assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'TRUST_LIST_UNAVAILABLE', retryable: true, codeRedeemed: false });
+    world.gateway.state.tirDown = false;
+    assert.equal((await w.wallet.offers.accept(offer, { txCode })).ok, true, 'back: the same offer completes');
   });
 });
 

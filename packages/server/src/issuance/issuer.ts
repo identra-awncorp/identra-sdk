@@ -113,7 +113,12 @@ interface TokenRecord { offerId: string; subjectRef: string; configurationId: st
  * proof key, the SHA-256 of the proof's c_nonce, and the credential encrypted with a key derived from
  * the token's jti (the store holds only jti hashes, so its contents alone do not read it).
  */
-interface IssuedRecord { configurationId: string; cnfThumbprint: string; nonceHash: string; iv: string; tag: string; sealed: string }
+interface IssuedRecord { configurationId: string; encrypted: boolean; cnfThumbprint: string; nonceHash: string; iv: string; tag: string; sealed: string }
+
+/** How often the same request may fetch the credential again after the first answer (LG-02 review F3). */
+export const MAX_SAME_AGAIN = 3;
+/** While a token's credential is being issued, the same request again is told to retry shortly (review F4). */
+const ISSUING_SECONDS = 30;
 
 const sealKey = (jti: string) => createHash('sha256').update(`identra-credential-retry:${jti}`, 'utf8').digest();
 /** Bytes as letters a-p (two per byte): random bytes then never spell a PIN or any other digit run a scan for secrets looks for. */
@@ -217,6 +222,8 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
     if (!record || request.body.length > MAX_BODY_BYTES) return null;
     const parsed = await lib.parseCredentialRequest({ contentType: contentType(request), body: request.body });
     if (!parsed.ok || parsed.configurationId !== record.configurationId || parsed.draftProof || parsed.otherProofs || parsed.jwtProofs.length !== 1) return null;
+    // The first answer was encrypted: so is every repeat (a party that sees request bodies, not responses, gains nothing).
+    if (record.encrypted && !parsed.responseEncryption) return null;
     const proof = await verifyProof(parsed.jwtProofs[0], { issuerUri, verifier, now: clock.now() });
     if (!proof.ok || (await jwkThumbprint(proof.jwk, hasher)) !== record.cnfThumbprint) return null;
     if (base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))) !== record.nonceHash) return null;
@@ -227,8 +234,16 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       if (!contentType(request).startsWith('application/jwt') || !publicJwk || (jwk as { alg?: unknown }).alg !== 'ECDH-ES' || (enc !== 'A256GCM' && enc !== 'A128GCM')) return null;
       encryption = { jwk: { ...publicJwk, alg: 'ECDH-ES' }, enc };
     }
+    if ((await store.increment(await hashedKey('same-again', jti), tokenSeconds)) > MAX_SAME_AGAIN) return null;
     const response = await lib.credentialResponse(unseal(jti, record), encryption);
     return { status: 200, headers: { 'Content-Type': response.contentType, 'Cache-Control': 'no-store' }, body: response.body };
+  }
+
+  /** A request whose token (or c_nonce) is already spent: the credential again (sameAgain), 503 while it is still being issued, else null. */
+  async function spentAnswer(jti: string, request: HttpRequest): Promise<HttpResponse | null> {
+    const again = await sameAgain(jti, request);
+    if (again) return again;
+    return (await store.get(await hashedKey('issuing', jti)).catch(() => null)) !== null ? unavailable() : null;
   }
 
   return {
@@ -345,7 +360,7 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       const invalidToken = oauthError(401, 'invalid_token', 'the access token is not valid');
       if (tokenKey === null) return invalidToken;
       // Spent: the same request again (same proof, so the same key and c_nonce) gets the same credential.
-      if (!token) return (await sameAgain(jti!, request)) ?? invalidToken;
+      if (!token) return (await spentAnswer(jti!, request)) ?? invalidToken;
       if (request.body.length > MAX_BODY_BYTES) return oauthError(400, 'invalid_credential_request', 'the request is too large');
 
       const encrypted = contentType(request).startsWith('application/jwt');
@@ -377,33 +392,39 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       } catch {
         return unavailable();
       }
-      if (nonceTaken === null) return oauthError(400, 'invalid_nonce', 'the c_nonce is unknown, expired or used');
-      if (tokenTaken === null) return (await sameAgain(jti!, request)) ?? invalidToken;
-
-      // Order of effects (architecture section 8): a failure from here on throws; the token is spent,
-      // an allocated status index stays reserved and unused, and the offer is not marked issued.
-      const claims = await config.credentials[token.configurationId]!.resolveClaims(token.subjectRef);
-      if (claims === null) return oauthError(400, 'credential_request_denied', 'no credential is available for this offer');
-      const status = await config.allocateStatus();
-      const issuedAt = new Date(now.getTime());
-      const compact = await issueDiploma({ signer, hasher, random, clock: { now: () => issuedAt }, iss: issuerDid ?? issuerUri, cnfJwk: proof.jwk, status, claims });
-      const response = await lib.credentialResponse(compact, encryption);
-      const cnfThumbprint = await jwkThumbprint(proof.jwk, hasher);
-      const { credentialId } = await config.credentials[token.configurationId]!.onIssued({
-        offerId: token.offerId, subjectRef: token.subjectRef, statusUri: status.uri, statusIdx: status.idx, cnfThumbprint, issuedAt,
-      });
+      if (nonceTaken === null) return (await spentAnswer(jti!, request)) ?? oauthError(400, 'invalid_nonce', 'the c_nonce is unknown, expired or used');
+      if (tokenTaken === null) return (await spentAnswer(jti!, request)) ?? invalidToken;
+      const issuingKey = await hashedKey('issuing', jti!);
+      await store.put(issuingKey, '1', ISSUING_SECONDS).catch(() => {});
+      // Until the end of this request (also when it throws), the same request again is told to retry shortly.
       try {
-        const record: IssuedRecord = { configurationId: token.configurationId, cnfThumbprint, nonceHash: base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))), ...seal(jti!, compact) };
-        await store.put(await hashedKey('issued-for', jti!), JSON.stringify(record), tokenSeconds);
-      } catch {
-        // Without it a lost answer cannot be fetched again (401 as before); the credential is issued.
+        // Order of effects (architecture section 8): a failure from here on throws; the token is spent,
+        // an allocated status index stays reserved and unused, and the offer is not marked issued.
+        const claims = await config.credentials[token.configurationId]!.resolveClaims(token.subjectRef);
+        if (claims === null) return oauthError(400, 'credential_request_denied', 'no credential is available for this offer');
+        const status = await config.allocateStatus();
+        const issuedAt = new Date(now.getTime());
+        const compact = await issueDiploma({ signer, hasher, random, clock: { now: () => issuedAt }, iss: issuerDid ?? issuerUri, cnfJwk: proof.jwk, status, claims });
+        const response = await lib.credentialResponse(compact, encryption);
+        const cnfThumbprint = await jwkThumbprint(proof.jwk, hasher);
+        const { credentialId } = await config.credentials[token.configurationId]!.onIssued({
+          offerId: token.offerId, subjectRef: token.subjectRef, statusUri: status.uri, statusIdx: status.idx, cnfThumbprint, issuedAt,
+        });
+        try {
+          const record: IssuedRecord = { configurationId: token.configurationId, encrypted: encryption !== null, cnfThumbprint, nonceHash: base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))), ...seal(jti!, compact) };
+          await store.put(await hashedKey('issued-for', jti!), JSON.stringify(record), tokenSeconds);
+        } catch {
+          // Without it a lost answer cannot be fetched again (401 as before); the credential is issued.
+        }
+        try {
+          await flag('issued', token.offerId, credentialId);
+        } catch {
+          // The credential is issued and recorded by onIssued; only the portal's display status lags.
+        }
+        return { status: 200, headers: { 'Content-Type': response.contentType, 'Cache-Control': 'no-store' }, body: response.body };
+      } finally {
+        await store.take(issuingKey).catch(() => {});
       }
-      try {
-        await flag('issued', token.offerId, credentialId);
-      } catch {
-        // The credential is issued and recorded by onIssued; only the portal's display status lags.
-      }
-      return { status: 200, headers: { 'Content-Type': response.contentType, 'Cache-Control': 'no-store' }, body: response.body };
     },
   };
 }

@@ -358,3 +358,17 @@ describe('a response after the session is final, a decline, a cancelled session 
     assert.equal(await w.verifier.cancelSession('../x'), false);
   });
 });
+
+describe('security re-review F1: the moment between taking the open marker and writing the accepted body', () => {
+  test('a response arriving then gets 503 with Retry-After, not a 400 the wallet would take as final', async () => {
+    // The window held open: the accepted body is never written and the request record is not removed.
+    const w = await world({ store: (inner) => ({ ...inner, put: (k, v, t) => (k.includes(':accepted:') ? Promise.reject(new Error('slow')) : inner.put(k, v, t)), take: (k) => (k.includes(':request:') ? inner.get(k) : inner.take(k)) }) });
+    const s = await w.session();
+    const jwe = await w.encrypt(s.payload, { vp_token: { credential: [await w.present(s.payload)] }, state: s.payload.state });
+    assert.equal((await w.verifier.handleResponse(s.requestId, form(`response=${jwe}`)))?.response.status, 200);
+    const again = await w.verifier.handleResponse(s.requestId, form(`response=${jwe}`));
+    assert.deepEqual([again?.response.status, again?.response.headers['Retry-After'], again?.outcome.final], [503, '1', false]);
+    assert.equal((await w.verifier.session(s.id))?.status, 'verified');
+  });
+});
+

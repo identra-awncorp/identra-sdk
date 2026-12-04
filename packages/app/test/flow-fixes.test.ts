@@ -233,3 +233,49 @@ describe('LG-10: "check again" reads a fresh status list', () => {
     assert.deepEqual([after.ok, after.ok && after.status], [true, 'revoked'], 'the fresh list replaced the held one');
   });
 });
+
+describe('security re-review fixes (04/12/2026)', () => {
+  test('F6: only an app NotSentError or Node\'s exact "fetch failed" with a connect-phase cause is "not sent"', async () => {
+    const { notSentFailure } = await import('../dist/wallet/fetch.js');
+    const code = (c: string) => Object.assign(new Error(c), { code: c });
+    const nodeFailure = (cause: unknown) => Object.assign(new TypeError('fetch failed'), { cause });
+    assert.equal(notSentFailure(new NotSentError()), true);
+    assert.equal(notSentFailure(nodeFailure(code('ECONNREFUSED'))), true);
+    assert.equal(notSentFailure(nodeFailure(code('ENOTFOUND'))), true);
+    assert.equal(notSentFailure(nodeFailure(Object.assign(new AggregateError([code('ECONNREFUSED'), code('ECONNREFUSED')]), { code: 'ECONNREFUSED' }))), true);
+    // Not certain: each of these may come after bytes were sent.
+    assert.equal(notSentFailure(nodeFailure(Object.assign(new AggregateError([code('ECONNREFUSED'), code('ECONNRESET')]), { code: 'ECONNREFUSED' }))), false, 'every error of the aggregate, whatever its own code');
+    assert.equal(notSentFailure(Object.assign(new Error('timed out'), { cause: code('ECONNREFUSED') })), false, 'a wrapper keeping an early refusal as cause');
+    assert.equal(notSentFailure(nodeFailure(Object.assign(new Error('x'), { cause: code('ECONNREFUSED') }))), false, 'only the direct cause');
+    assert.equal(notSentFailure(nodeFailure(code('ECONNRESET'))), false);
+    assert.equal(notSentFailure(new TypeError('Failed to fetch')), false);
+    assert.equal(notSentFailure(code('ECONNREFUSED')), false, 'not Node\'s fetch failure');
+    const throwing = new TypeError('fetch failed');
+    Object.defineProperty(throwing, 'cause', { get() { throw new Error('boom'); } });
+    assert.equal(notSentFailure(throwing), false, 'unreadable: may have been sent');
+  });
+
+  test('F2: a resend of a lost credential request answered 503 is kept and sent again; one credential in all', async () => {
+    const world = await createWorld(listener);
+    let step = 0;
+    const w = world.newWallet('noble', fetchWith(async (url, init, send) => {
+      if (init?.method !== 'POST' || !url.endsWith('/credential')) return send();
+      step++;
+      if (step === 1) {
+        await send();
+        throw new TypeError('socket hang up');
+      }
+      if (step === 2) return { status: 503, headers: new Headers({ 'content-type': 'application/json' }), text: async () => '{"error":"temporarily_unavailable"}' };
+      return send();
+    }));
+    const created = await world.offer();
+    const resolved = await w.wallet.offers.resolve(created.offerUri);
+    assert.ok(resolved.ok);
+    assert.equal((await w.wallet.offers.accept(resolved.offer, { txCode: created.txCode })).ok, false);
+    const second = await w.wallet.offers.accept(resolved.offer, { txCode: created.txCode });
+    assert.deepEqual([second.ok, !second.ok && second.retryable], [false, true]);
+    assert.equal(w.secrets.size, 1, 'the key is still kept');
+    assert.equal((await w.wallet.offers.accept(resolved.offer, { txCode: created.txCode })).ok, true);
+    assert.deepEqual([world.issued.length, w.rows.size, w.secrets.size], [1, 1, 1]);
+  });
+});

@@ -434,6 +434,17 @@ export function createIssuance(ctx: WalletContext) {
       if (state.codeUsed) return { ok: false, code: C.OFFER_EXPIRED, retryable: false };
       // An empty PIN would cost one of the issuer's five attempts: refused here, nothing is sent.
       if (state.txCodeRequired && !txCode) return { ok: false, code: C.TX_CODE_REQUIRED, retryable: true };
+      // LG-02: CertNet is asked again right before the code is spent (recognition can be withdrawn
+      // between the scan and this press); a refusal here costs nothing.
+      if (state.issuerDid !== null && ctx.dpki) {
+        let trust;
+        try {
+          trust = await ctx.dpki.trustRegistry.lookupIssuer(state.issuerDid, state.vct, ctx.clock.now());
+        } catch {
+          return { ok: false, code: C.TRUST_LIST_UNAVAILABLE, retryable: true };
+        }
+        if (!trust.trusted) return { ok: false, code: C.ISSUER_NOT_TRUSTED, retryable: false };
+      }
       try {
         const t = await requestAccessToken(state.session, txCode, deps);
         state.codeUsed = true;
@@ -487,7 +498,8 @@ export function createIssuance(ctx: WalletContext) {
         // while it lives. Any other answer from the issuer is definitive. Without an answer the issuer
         // may have issued: the same request is sent again unchanged; after a 503 a new one is made.
         if (!retryLater(failureOf(e))) state.token = null;
-        else if (failureOf(e).code === 'NETWORK_ERROR' && tokenUsable(state)) {
+        else if ((failureOf(e).code === 'NETWORK_ERROR' || again) && tokenUsable(state)) {
+          // A resend answered 503 stays a resend: the issuer may hold the credential (review F2), or be issuing it (F4).
           state.unanswered = { keyId, publicJwk, proof: sent };
           keyHandedOver = true;
         }

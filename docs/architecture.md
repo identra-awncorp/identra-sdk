@@ -1638,3 +1638,23 @@ Credentials:
   copy younger than 15 minutes; when the fetch fails the held copy answers until its `exp`, as on any
   check. New wallet codes: `OFFER_LOCKED`, `ISSUER_NOT_TRUSTED` (issuance), `REQUEST_ANSWERED`;
   core codes `OFFER_LOCKED`, `REQUEST_ANSWERED`, `ACCESS_DENIED`.
+
+Independent security re-review of these changes (04/12/2026, `tmp/fix-luong/SECURITY-REVIEW.md` in
+the main checkout), fixed:
+- F1: a response that arrives while the session is being made final (open marker taken, the
+  accepted body not written yet) is answered `503 temporarily_unavailable`, `Retry-After: 1`, not
+  `400`: the wallet resends and then gets `200` or `already_answered`.
+- F2: a resend of an unanswered credential request that is answered with a 5xx stays a resend (key
+  and proof kept).
+- F3: a repeat is refused (`401`) without response encryption when the first answer was encrypted,
+  and after `MAX_SAME_AGAIN` (3) repeats.
+- F4: while the token's credential is being issued, the same request again (or one whose `c_nonce`
+  the first request took) gets `503`, `Retry-After: 1`, instead of a final `401` / `400 invalid_nonce`.
+- F6: "certainly not sent" is only an app `NotSentError`, or exactly Node's fetch failure (`TypeError`
+  "fetch failed") whose DIRECT `cause` is `ENOTFOUND` / `EAI_AGAIN` / `ECONNREFUSED` or an
+  `AggregateError` of only those; nothing deeper in a cause chain; an unreadable property is "may
+  have been sent".
+- LG-02 (re-walk D2): `accept` asks the CertNet trust registry again right before the token request
+  (the PIN) for a DID issuer: `ISSUER_NOT_TRUSTED` (not retryable) or `TRUST_LIST_UNAVAILABLE`
+  (retryable), `codeRedeemed: false`, nothing sent.
+

@@ -11,7 +11,7 @@ import {
 import { sha256 } from '@noble/hashes/sha2.js';
 import { createWebCryptoSigner, generateWebCryptoKeyPair, webCryptoHasher, webCryptoRandom, webCryptoVerifier } from '@identra/sdk-core/webcrypto';
 import {
-  createCredentialIssuer, createMemoryStateStore, createMemoryStatusListStorage, createStatusListService, generateIssuerKeys,
+  createCredentialIssuer, createMemoryStateStore, createMemoryStatusListStorage, createStatusListService, generateIssuerKeys, MAX_SAME_AGAIN,
   type CredentialHandlers, type CredentialIssuerConfig, type HttpResponse, type IssuedEvent, type ProtocolStateStore,
 } from '@identra/sdk-server';
 import { fakeClock } from './helpers.js';
@@ -266,6 +266,41 @@ describe('credential endpoint', () => {
     const r2 = await w.credential(at, await w.requestWith({ jwt: [proofJwt] }));
     assert.equal(r2.status, 200);
     assert.deepEqual(body(r2), body(r1));
+  });
+
+  test('review F3: a repeat is refused unencrypted when the first answer was encrypted, and after MAX_SAME_AGAIN repeats', async () => {
+    const w = await world();
+    const o = await w.newOffer();
+    const at = body(await w.token(o.code, o.txCode))['access_token'] as string;
+    const proofJwt = await w.proof();
+    const responseKey = await globalThis.crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const jwk = { ...normalizeEcPublicJwk(await globalThis.crypto.subtle.exportKey('jwk', responseKey.publicKey))!, alg: 'ECDH-ES' };
+    const encryptedRequest = async () => new CompactEncrypt(utf8Encode(JSON.stringify({ ...(await w.requestWith({ jwt: [proofJwt] })), credential_response_encryption: { jwk, enc: 'A256GCM' } })))
+      .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A128GCM', kid: w.keys.requestEncryption.publicJwk.kid }).encrypt(await importJWK(w.keys.requestEncryption.publicJwk, 'ECDH-ES'));
+    assert.equal((await w.credential(at, await encryptedRequest(), 'application/jwt')).status, 200);
+    assert.deepEqual(error(await w.credential(at, await w.requestWith({ jwt: [proofJwt] }))), [401, 'invalid_token'], 'a plaintext repeat of an encrypted answer');
+    for (let i = 0; i < MAX_SAME_AGAIN; i++) assert.equal((await w.credential(at, await encryptedRequest(), 'application/jwt')).status, 200, `repeat ${i + 1}`);
+    assert.equal((await w.credential(at, await encryptedRequest(), 'application/jwt')).status, 401, 'no more repeats');
+    assert.equal(w.issued.length, 1);
+  });
+
+  test('review F4: the same request while the first is still being issued gets 503 Retry-After (not a final error); afterwards the same credential', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const w = await world({ handlers: { resolveClaims: async () => (await held, { ...DIPLOMA }) } });
+    const o = await w.newOffer();
+    const at = body(await w.token(o.code, o.txCode))['access_token'] as string;
+    const request = await w.requestWith({ jwt: [await w.proof()] });
+    const first = w.credential(at, request);
+    await new Promise((r) => setTimeout(r, 20));
+    const during = await w.credential(at, request);
+    assert.deepEqual([during.status, during.headers['Retry-After']], [503, '1']);
+    release();
+    assert.equal((await first).status, 200);
+    const after = await w.credential(at, request);
+    assert.equal(after.status, 200);
+    assert.deepEqual(body(after), body(await first));
+    assert.equal(w.issued.length, 1);
   });
 
   test('access token missing, expired, forged or of another key: 401 invalid_token with WWW-Authenticate', async () => {

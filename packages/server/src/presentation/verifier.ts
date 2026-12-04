@@ -331,7 +331,14 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     async handleResponse(requestId, req) {
       const now = clock.now();
       const request = ID.test(requestId) ? await read<RequestRecord>(key('request', requestId)) : null;
-      if (!request || request.expiresAt <= now.getTime() || (await store.get(key('open', requestId))) === null) return answeredBefore(requestId, req);
+      if (!request || request.expiresAt <= now.getTime() || (await store.get(key('open', requestId))) === null) {
+        const before = await answeredBefore(requestId, req);
+        // Being made final this very moment (the open marker is taken, the accepted body not written
+        // yet): try again in a second rather than a 400 the wallet would take as final (review F1).
+        if (before || !request || request.expiresAt <= now.getTime()) return before;
+        const r = oauthError(503, 'temporarily_unavailable', 'the request is being answered; try again shortly');
+        return { response: { ...r, headers: { ...r.headers, 'Retry-After': '1' } }, outcome: { sessionId: request.id, final: false } };
+      }
       // From here every refusal counts against the request (refused): a flood ends the session.
       if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/x-www-form-urlencoded') || req.body.length > MAX_RESPONSE_BYTES) return refused(requestId, request, now, 'MALFORMED');
       const params = new URLSearchParams(req.body);
