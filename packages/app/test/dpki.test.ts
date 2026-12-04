@@ -46,6 +46,9 @@ function patchMetadata(name: string, patch: (m: Record<string, unknown>) => void
   listener.routes.set(key, patched);
 }
 
+/** A wallet whose trust registry recognises every DID: for tests of the rules that come after the recognition asked at resolve (LG-02). */
+const recognisingAll = (world: World) => world.newDidWallet({ dpki: { ...world.gateway.dpki(world.clock), trustRegistry: { lookupIssuer: async () => ({ trusted: true as const, displayName: null }) } } });
+
 const codeAt = (checks: { id: string; code: string | null }[] | undefined, id: string) => checks?.find((c) => c.id === id)?.code;
 
 /** The verifier's "could not reach CertNet" answer (sdk-server ISSUER_REGISTRY_UNAVAILABLE). */
@@ -110,12 +113,8 @@ describe('receiving from a DID issuer', () => {
   });
 
   test('ISSUER_MISMATCH for every combination the metadata does not declare; nothing is stored and the key is deleted', async () => {
+    // A declared DID that CertNet does not recognise (OTHER_DID here) is refused at resolve since LG-02: see below.
     const cases: [string, () => Promise<World>][] = [
-      ['metadata names another DID than the credential iss', async () => {
-        const world = await createWorld(listener, { did: {} });
-        patchMetadata('truong-did', (m) => (m['identra_issuer_did'] = OTHER_DID));
-        return world;
-      }],
       ['metadata names a DID but the credential is X.509', async () => {
         const world = await createWorld(listener);
         patchMetadata('truong-mau', (m) => (m['identra_issuer_did'] = DID));
@@ -130,21 +129,36 @@ describe('receiving from a DID issuer', () => {
     ];
     for (const [name, make] of cases) {
       const world = await make();
-      const w = world.newDidWallet();
+      const w = recognisingAll(world);
       const { offer, txCode } = await resolved(world, w);
       assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'ISSUER_MISMATCH', retryable: false, codeRedeemed: true }, name);
       assert.deepEqual([w.rows.size, w.secrets.size], [0, 0], name);
     }
   });
 
+  test('LG-02: a declared DID that CertNet does not recognise for the type, or a registry without an answer, is refused at resolve: no PIN, no key', async () => {
+    const other = await createWorld(listener, { did: {} });
+    patchMetadata('truong-did', (m) => (m['identra_issuer_did'] = OTHER_DID));
+    const w = other.newDidWallet();
+    assert.deepEqual(await w.wallet.offers.resolve((await other.offer()).offerUri), { ok: false, code: 'ISSUER_NOT_TRUSTED' }, 'unknown to the registry');
+    for (const recognition of ['rejected', 'unrecognized']) {
+      const world = await createWorld(listener, { did: {} });
+      world.gateway.state.recognition = recognition;
+      assert.deepEqual(await world.newDidWallet().wallet.offers.resolve((await world.offer()).offerUri), { ok: false, code: 'ISSUER_NOT_TRUSTED' }, recognition);
+    }
+    const down = await createWorld(listener, { did: {} });
+    down.gateway.state.tirDown = true;
+    const dw = down.newDidWallet();
+    assert.deepEqual(await dw.wallet.offers.resolve((await down.offer()).offerUri), { ok: false, code: 'TRUST_LIST_UNAVAILABLE' }, 'registry down');
+    down.gateway.state.tirDown = false;
+    assert.equal((await dw.wallet.offers.resolve((await down.offer()).offerUri)).ok, true, 'back: the same kind of offer resolves');
+    assert.equal(listener.requests.some((r) => r.includes('/token')), false, 'no PIN spent');
+    assert.equal(w.secrets.size + dw.secrets.size, 0, 'no key');
+  });
+
   test('the receipt rule is applied to the decoded credential before verification: nothing is fetched for a credential refused anyway', async () => {
     const cases: [string, () => Promise<World>][] = [
       ['status list on another host', () => createWorld(listener, { did: { statusOrigin: 'https://tracker.example.net' } })],
-      ['iss is not the declared DID', async () => {
-        const world = await createWorld(listener, { did: {} });
-        patchMetadata('truong-did', (m) => (m['identra_issuer_did'] = OTHER_DID));
-        return world;
-      }],
       ['no DID declared, a DID credential', async () => {
         const world = await createWorld(listener, { did: {} });
         patchMetadata('truong-did', (m) => delete m['identra_issuer_did']);
@@ -156,7 +170,8 @@ describe('receiving from a DID issuer', () => {
       const w = world.newDidWallet();
       const { offer, txCode } = await resolved(world, w);
       assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'ISSUER_MISMATCH', retryable: false, codeRedeemed: true }, name);
-      assert.deepEqual(world.gateway.state.calls, [], `${name}: no gateway request`);
+      // Only the recognition asked at resolve (LG-02): no DID resolution, no status list.
+      assert.deepEqual(world.gateway.state.calls.filter((u) => !u.includes('/v1/trust-registry/issuers/')), [], `${name}: no gateway request but the trust registry at resolve`);
       assert.equal(listener.requests.some((r) => r.includes('/status/')), false, `${name}: no status list request`);
       assert.deepEqual([w.rows.size, w.secrets.size], [0, 0], name);
     }
@@ -192,7 +207,7 @@ describe('receiving from a DID issuer', () => {
     assert.equal(MAX_DID_LENGTH, 128);
     const longest = await createWorld(listener, { did: {} });
     patchMetadata('truong-did', (m) => (m['identra_issuer_did'] = ofLength(MAX_DID_LENGTH)));
-    assert.equal((await resolved(longest, longest.newDidWallet())).offer.issuerDid, ofLength(MAX_DID_LENGTH));
+    assert.equal((await resolved(longest, recognisingAll(longest))).offer.issuerDid, ofLength(MAX_DID_LENGTH));
     for (const did of [ofLength(MAX_DID_LENGTH + 1), `did:certnet:mainnet:${'A'.repeat(20_000)}`]) {
       const world = await createWorld(listener, { did: {} });
       patchMetadata('truong-did', (m) => (m['identra_issuer_did'] = did));
@@ -212,7 +227,8 @@ describe('receiving from a DID issuer', () => {
       assert.equal(w.secrets.size, 0);
     }
     assert.equal(listener.requests.some((r) => r.includes('/token')), false, 'no PIN spent');
-    assert.deepEqual(world.gateway.state.calls, []);
+    assert.equal(world.gateway.state.calls.length, 2, 'only the recognition of the two resolves that passed (LG-02); none for another network');
+    assert.ok(world.gateway.state.calls.every((u) => u.includes('/v1/trust-registry/issuers/')));
     assert.throws(() => onNetwork('devnet'), TypeError);
   });
 
@@ -228,11 +244,12 @@ describe('receiving from a DID issuer', () => {
     }
   });
 
-  test('resolve says which path the issuer declared: its unverified DID without a gateway request, null for an X.509 issuer', async () => {
+  test('resolve says which path the issuer declared: its DID after one trust registry request (LG-02), no DID resolution; null for an X.509 issuer', async () => {
     const world = await createWorld(listener, { did: {} });
     const { offer } = await resolved(world, world.newDidWallet());
     assert.equal(offer.issuerDid, DID);
-    assert.deepEqual(world.gateway.state.calls, []);
+    assert.equal(world.gateway.state.calls.length, 1);
+    assert.ok(world.gateway.state.calls[0]!.startsWith(`${world.gateway.base}/v1/trust-registry/issuers/`));
     const x509 = await createWorld(listener);
     assert.equal((await resolved(x509, x509.newWallet())).offer.issuerDid, null);
     assert.equal((await resolved(x509, x509.newDidWallet())).offer.issuerDid, null);
@@ -313,18 +330,21 @@ describe('not checked yet versus refused', () => {
     assert.deepEqual(await w.wallet.presentations.submit(request.request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_INVALID' }, 'answered: forgotten');
   });
 
-  test('only a 503 with issuer_registry_unavailable is that failure: other answers stay VERIFIER_ERROR and the request is forgotten', async () => {
+  test('only a 503 with issuer_registry_unavailable is that failure: other answers stay VERIFIER_ERROR; after a 5xx the same response is sent again (LG-16), after a 4xx the request is forgotten', async () => {
     const world = await createWorld(listener, { did: {} });
     const w = world.newDidWallet();
     const credentialId = await world.issueTo(w);
     const verifier = await world.newVerifier({ dpki: true });
     const json = (error: string) => JSON.stringify({ error, error_description: 'x' });
     for (const [status, body] of [[503, json('temporarily_unavailable')], [503, ''], [503, 'issuer_registry_unavailable'], [500, json('issuer_registry_unavailable')], [400, json('issuer_registry_unavailable')]] as const) {
-      listener.routes.set('POST /oid4vp/response/*', async () => ({ status, headers: { 'Content-Type': 'application/json' }, body }));
+      const posts: string[] = [];
+      listener.routes.set('POST /oid4vp/response/*', async (req) => (posts.push(req.body), { status, headers: { 'Content-Type': 'application/json' }, body }));
       const request = await w.wallet.presentations.resolve((await newSession(verifier)).qr);
       assert.ok(request.ok);
       assert.deepEqual(await w.wallet.presentations.submit(request.request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'VERIFIER_ERROR' }, `${status} ${body}`);
-      assert.deepEqual(await w.wallet.presentations.submit(request.request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_INVALID' }, `${status} ${body}`);
+      assert.deepEqual(await w.wallet.presentations.submit(request.request, { credentialId, claimSetIndex: 1 }), { ok: false, code: status >= 500 ? 'VERIFIER_ERROR' : 'REQUEST_INVALID' }, `${status} ${body}`);
+      assert.equal(posts.length, status >= 500 ? 2 : 1, `${status} ${body}`);
+      assert.equal(new Set(posts).size, 1, `${status} ${body}: the very same response`);
     }
   });
 
@@ -396,12 +416,12 @@ describe('not checked yet versus refused', () => {
     assert.deepEqual([failed.ok && failed.status, failed.ok && codeAt(failed.checks, 'did_resolution')], ['invalid', 'DID_RESOLUTION_FAILED']);
   });
 
-  test('issuer rejected or unrecognized by the trust registry at receipt: refused as invalid, not retryable', async () => {
+  test('issuer rejected or unrecognized by the trust registry at receipt (after a resolve that found it recognised): refused as invalid, not retryable', async () => {
     for (const recognition of ['rejected', 'unrecognized']) {
       const world = await createWorld(listener, { did: {} });
-      world.gateway.state.recognition = recognition;
       const w = world.newDidWallet();
       const { offer, txCode } = await resolved(world, w);
+      world.gateway.state.recognition = recognition;
       const r = await w.wallet.offers.accept(offer, { txCode });
       assert.deepEqual([r.ok, !r.ok && r.code, !r.ok && r.retryable, !r.ok && codeAt(r.checks, 'issuer_trust')], [false, 'CREDENTIAL_INVALID', false, 'ISSUER_NOT_TRUSTED'], recognition);
       assert.deepEqual([w.rows.size, w.secrets.size], [0, 0], recognition);
@@ -425,7 +445,7 @@ describe('the verifier says it could not reach CertNet (503 issuer_registry_unav
     }
   });
 
-  test('a DID credential in a wallet without dpki: VERIFIER_ERROR and the request is forgotten', async () => {
+  test('a DID credential in a wallet without dpki: VERIFIER_ERROR, never DID_RESOLUTION_UNAVAILABLE; the same response is sent again at most MAX_PRESENTATION_SENDS times in all', async () => {
     const world = await createWorld(listener, { did: {} });
     const holder = world.newDidWallet();
     const credentialId = await world.issueTo(holder);
@@ -434,9 +454,10 @@ describe('the verifier says it could not reach CertNet (503 issuer_registry_unav
     const posts = answerRegistryDown();
     const request = await resolvedRequest(off, verifier);
     assert.equal(request.matches[0]!.trustPath, 'did');
-    assert.deepEqual(await off.wallet.presentations.submit(request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'VERIFIER_ERROR' });
+    for (let i = 0; i < MAX_PRESENTATION_SENDS; i++) assert.deepEqual(await off.wallet.presentations.submit(request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'VERIFIER_ERROR' }, `send ${i + 1}`);
     assert.deepEqual(await off.wallet.presentations.submit(request, { credentialId, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_INVALID' });
-    assert.equal(posts.length, 1);
+    assert.equal(posts.length, MAX_PRESENTATION_SENDS);
+    assert.equal(new Set(posts).size, 1, 'the very same response each time (LG-16)');
   });
 
   test('a DID credential with dpki: kept with delivered: true and pinned to what was sent; another claim set or credential is refused and sends nothing', async () => {
@@ -459,7 +480,7 @@ describe('the verifier says it could not reach CertNet (503 issuer_registry_unav
       const sentBefore: number = posts.length;
       assert.deepEqual(await w.wallet.presentations.submit(request, other), { ok: false, code: 'REQUEST_INVALID' }, JSON.stringify(other));
       assert.deepEqual(await w.wallet.presentations.submit(request, sent), { ok: false, code: 'REQUEST_INVALID' }, 'forgotten');
-      assert.deepEqual(w.wallet.presentations.decline(request), { ok: false, code: 'REQUEST_INVALID' });
+      assert.deepEqual(await w.wallet.presentations.decline(request), { ok: false, code: 'REQUEST_INVALID' });
       assert.equal(posts.length, sentBefore, 'nothing sent');
     }
     // Still a programming error to name a choice that was never offered.
@@ -494,7 +515,7 @@ describe('the verifier says it could not reach CertNet (503 issuer_registry_unav
       let posts = 0;
       listener.routes.set('POST /oid4vp/response/*', async () => {
         posts++;
-        during = touch === 'decline' ? w.wallet.presentations.decline(request) : await w.wallet.presentations.submit(request, choice);
+        during = touch === 'decline' ? await w.wallet.presentations.decline(request) : await w.wallet.presentations.submit(request, choice);
         return REGISTRY_DOWN;
       });
       assert.deepEqual(await w.wallet.presentations.submit(request, choice), { ok: false, code: 'VERIFIER_ERROR' }, touch);
@@ -849,7 +870,7 @@ describe('a delivered request stays pinned in the wallet, whatever object resolv
     assert.deepEqual(await w.wallet.presentations.submit(b, broad), INVALID, 'resolved before the delivery');
     assert.equal(posts.length, 1);
 
-    assert.deepEqual(w.wallet.presentations.decline(a), { ok: true });
+    assert.deepEqual(await w.wallet.presentations.decline(a), { ok: true, notified: false }, 'pinned: the verifier may hold a presentation, no decline is sent');
     const d = await resolveQr(w, qr);
     assert.deepEqual(d.pinned, { ...narrow, sends: 1 }, 'declining and scanning again unlocks nothing');
     assert.deepEqual(await w.wallet.presentations.submit(d, broad), INVALID);
@@ -997,14 +1018,15 @@ describe('any failure once the POST started pins the request too (M1): the verif
     };
   };
   const NETWORK = { ok: false, code: 'NETWORK_ERROR' };
-  const cases: { name: string; did: boolean; answer?: Handler; drop?: 'drop' | 'timeout'; result: unknown }[] = [
-    { name: 'X.509, 500', did: false, answer: json(500, 'server_error'), result: VERIFIER_ERROR },
-    { name: 'X.509, 503 issuer_registry_unavailable', did: false, answer: async () => REGISTRY_DOWN, result: VERIFIER_ERROR },
-    { name: 'X.509, 400', did: false, answer: json(400, 'invalid_request'), result: VERIFIER_ERROR },
-    { name: 'DID, 500', did: true, answer: json(500, 'server_error'), result: VERIFIER_ERROR },
-    { name: 'DID, 503 of another kind', did: true, answer: json(503, 'temporarily_unavailable'), result: VERIFIER_ERROR },
-    { name: 'X.509, connection dropped after the body was written', did: false, drop: 'drop', result: NETWORK },
-    { name: 'DID, timeout after the body was written', did: true, drop: 'timeout', result: NETWORK },
+  // `resend`: the object itself stays usable for the same response (5xx, network: LG-16); a 4xx forgets it.
+  const cases: { name: string; did: boolean; answer?: Handler; drop?: 'drop' | 'timeout'; result: unknown; resend: boolean }[] = [
+    { name: 'X.509, 500', did: false, answer: json(500, 'server_error'), result: VERIFIER_ERROR, resend: true },
+    { name: 'X.509, 503 issuer_registry_unavailable', did: false, answer: async () => REGISTRY_DOWN, result: VERIFIER_ERROR, resend: true },
+    { name: 'X.509, 400', did: false, answer: json(400, 'invalid_request'), result: VERIFIER_ERROR, resend: false },
+    { name: 'DID, 500', did: true, answer: json(500, 'server_error'), result: VERIFIER_ERROR, resend: true },
+    { name: 'DID, 503 of another kind', did: true, answer: json(503, 'temporarily_unavailable'), result: VERIFIER_ERROR, resend: true },
+    { name: 'X.509, connection dropped after the body was written', did: false, drop: 'drop', result: NETWORK, resend: true },
+    { name: 'DID, timeout after the body was written', did: true, drop: 'timeout', result: NETWORK, resend: true },
   ];
   for (const c of cases) {
     test(`${c.name}: reopening the same QR is pinned to the selection sent; another claim set is REQUEST_INVALID and sends nothing; at most ${MAX_PRESENTATION_SENDS} sends`, async () => {
@@ -1028,6 +1050,7 @@ describe('any failure once the POST started pins the request too (M1): the verif
       assert.equal(first.matches[0]!.trustPath, c.did ? 'did' : 'x509');
       assert.equal(first.pinned, null);
       assert.deepEqual(await w.wallet.presentations.submit(first, narrow), c.result);
+      assert.deepEqual(await w.wallet.presentations.submit(first, broad), INVALID, 'that object refuses another claim set and forgets itself');
       assert.deepEqual(await w.wallet.presentations.submit(first, narrow), INVALID, 'that object is answered');
       // The reviewer's scenario: the same QR reopened with the broad claim set.
       for (let i = 0; i < 4; i++) {
@@ -1036,10 +1059,16 @@ describe('any failure once the POST started pins the request too (M1): the verif
         assert.deepEqual(await w.wallet.presentations.submit(again, broad), INVALID, `reopen ${i}`);
       }
       assert.equal(posts.length, 1, 'nothing sent with the broad claim set');
-      for (let i = 2; i <= MAX_PRESENTATION_SENDS; i++) assert.deepEqual(await w.wallet.presentations.submit(await resolveQr(w, qr), narrow), c.result, `send ${i}`);
+      const kept = await resolveQr(w, qr);
+      assert.deepEqual(await w.wallet.presentations.submit(kept, narrow), c.result, 'send 2');
+      // LG-16: after a 5xx or a network failure the same object sends the same response again; after a 4xx it is forgotten.
+      assert.deepEqual(await w.wallet.presentations.submit(kept, narrow), c.resend ? c.result : INVALID, 'send 3 on the same object');
+      if (!c.resend) assert.deepEqual(await w.wallet.presentations.submit(await resolveQr(w, qr), narrow), c.result, 'send 3 after a new scan');
       assert.deepEqual(await w.wallet.presentations.resolve(qr), INVALID, 'used up');
       assert.equal(posts.length, MAX_PRESENTATION_SENDS);
+      // fixedQr serves a new nonce on every fetch, so each new scan signs anew: the same claims each time.
       assert.equal(new Set(posts.map((b) => b.length)).size, 1, 'the same claims each time');
+      if (c.resend) assert.equal(posts[2], posts[1], 'the same object sent the very same response again (LG-16)');
     });
   }
 

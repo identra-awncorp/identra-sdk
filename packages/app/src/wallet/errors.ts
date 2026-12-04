@@ -13,9 +13,13 @@ export const WalletErrorCodes = Object.freeze({
   TX_CODE_WRONG: ErrorCodes.TX_CODE_WRONG,
   /** The offer needs a PIN, the code is not redeemed yet, and accept got none: nothing was sent. */
   TX_CODE_REQUIRED: ErrorCodes.TX_CODE_REQUIRED,
-  /** The offer expired, was used, or was destroyed after five wrong PINs. */
+  /** The offer expired, was used or was cancelled. */
   OFFER_EXPIRED: ErrorCodes.OFFER_EXPIRED,
-  /** Unreachable or too slow. */
+  /** The offer was ended by five wrong PINs (maybe someone else holding a picture of the QR): a new offer is needed (LG-13). */
+  OFFER_LOCKED: ErrorCodes.OFFER_LOCKED,
+  /** resolve, DID path: CertNet says the issuer's DID is not recognised for this type; nothing was sent, the PIN is not spent (LG-02). */
+  ISSUER_NOT_TRUSTED: ErrorCodes.ISSUER_NOT_TRUSTED,
+  /** Unreachable or too slow. From submit with `notSent: true`: nothing left the phone (LG-07). */
   NETWORK_ERROR: ErrorCodes.NETWORK_ERROR,
   /** The issuer answered something the protocol does not allow (error, redirect, oversized, malformed, wrong count). */
   ISSUER_ERROR: ErrorCodes.ISSUER_ERROR,
@@ -56,6 +60,11 @@ export const WalletErrorCodes = Object.freeze({
    * (ResolvedPresentation.pinned).
    */
   VERIFIER_ERROR: ErrorCodes.VERIFIER_ERROR,
+  /**
+   * submit: the verifier answered that another response already answered this request (LG-17): what
+   * this wallet sent was not used. Pinned like VERIFIER_ERROR (the verifier received it).
+   */
+  REQUEST_ANSWERED: ErrorCodes.REQUEST_ANSWERED,
   /**
    * submit, with `delivered: true`: the verifier received the presentation of a DID-path credential
    * but could not reach its issuer registry to check it (its 503 `issuer_registry_unavailable`); it

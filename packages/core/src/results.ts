@@ -52,6 +52,8 @@ export const ErrorCodes = Object.freeze({
   TX_CODE_WRONG: 'TX_CODE_WRONG',
   TX_CODE_REQUIRED: 'TX_CODE_REQUIRED',
   OFFER_EXPIRED: 'OFFER_EXPIRED',
+  /** The offer was ended by too many wrong PINs (the issuer's 404 `offer_locked`). */
+  OFFER_LOCKED: 'OFFER_LOCKED',
   NETWORK_ERROR: 'NETWORK_ERROR',
   ISSUER_ERROR: 'ISSUER_ERROR',
   CREDENTIAL_INVALID: 'CREDENTIAL_INVALID',
@@ -68,6 +70,10 @@ export const ErrorCodes = Object.freeze({
   REQUEST_INVALID: 'REQUEST_INVALID',
   REQUEST_EXPIRED: 'REQUEST_EXPIRED',
   VERIFIER_ERROR: 'VERIFIER_ERROR',
+  /** The verifier answered that another response already answered this request (sdk-server `already_answered`). */
+  REQUEST_ANSWERED: 'REQUEST_ANSWERED',
+  /** A session the holder declined (OpenID4VP error response `access_denied`): a statement about the request, never about a credential. */
+  ACCESS_DENIED: 'ACCESS_DENIED',
   KEY_INVALIDATED: 'KEY_INVALIDATED',
   USER_CANCELLED: 'USER_CANCELLED',
   DEVICE_LOCKED: 'DEVICE_LOCKED',

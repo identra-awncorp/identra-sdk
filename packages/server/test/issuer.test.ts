@@ -162,9 +162,21 @@ describe('token endpoint', () => {
     const o = await w.newOffer();
     const wrong = o.txCode === '999999' ? '999998' : '999999';
     for (let i = 0; i < 5; i++) assert.deepEqual(error(await w.token(o.code, wrong)), [400, 'invalid_grant']);
-    assert.equal((await w.issuer.offer(o.offerId)).status, 404);
-    assert.equal((await w.issuer.offerStatus(o.offerId))?.status, 'expired');
+    assert.deepEqual(error(await w.issuer.offer(o.offerId)), [404, 'offer_locked'], 'LG-13: the wallet can tell why');
+    assert.equal((await w.issuer.offerStatus(o.offerId))?.status, 'locked', 'LG-13: the portal can tell why');
     assert.deepEqual(error(await w.token(o.code, o.txCode)), [400, 'invalid_grant']);
+  });
+
+  test('LG-13: an offer that ended otherwise is not_found / expired, never locked', async () => {
+    const w = await world();
+    const o = await w.newOffer();
+    await w.issuer.cancelOffer(o.offerId);
+    assert.deepEqual(error(await w.issuer.offer(o.offerId)), [404, 'not_found']);
+    assert.equal((await w.issuer.offerStatus(o.offerId))?.status, 'expired');
+    const four = await w.newOffer();
+    const wrong = four.txCode === '999999' ? '999998' : '999999';
+    for (let i = 0; i < 4; i++) await w.token(four.code, wrong);
+    assert.equal((await w.issuer.offerStatus(four.offerId))?.status, 'pending');
   });
 
   test('an expired offer: invalid_grant, offer 404, status expired, then unknown after 30 minutes', async () => {
@@ -219,6 +231,41 @@ describe('credential endpoint', () => {
     assert.deepEqual(await w.issuer.offerStatus(o.offerId), { status: 'issued', subjectRef: 'sv001', credentialId: 'cred-1' });
     // The same access token again: one credential only.
     assert.deepEqual(error(await w.credential(at, await w.requestWith({ jwt: [await w.proof()] }))), [401, 'invalid_token']);
+  });
+
+  test('LG-02: the same credential request again (its answer was lost) gets the SAME credential, never a second one, never to another key', async () => {
+    const w = await world();
+    const o = await w.newOffer();
+    const at = body(await w.token(o.code, o.txCode))['access_token'] as string;
+    const nonce = await w.cNonce();
+    const request = await w.requestWith({ jwt: [await w.proof({ nonce })] });
+    const first = await w.credential(at, request);
+    assert.equal(first.status, 200, first.body);
+    const compact = ((body(first)['credentials'] as { credential: string }[])[0]!).credential;
+    w.clock.advance(120);
+    const again = await w.credential(at, request);
+    assert.equal(again.status, 200, again.body);
+    assert.equal(((body(again)['credentials'] as { credential: string }[])[0]!).credential, compact, 'the same signed credential');
+    assert.equal(w.issued.length, 1, 'recorded once');
+    assert.equal(w.allocations.length, 1, 'one status index');
+    const other = await createWebCryptoSigner(await generateWebCryptoKeyPair());
+    assert.deepEqual(error(await w.credential(at, await w.requestWith({ jwt: [await w.proof({ nonce, signer: other, header: { jwk: other.publicJwk } })] }))), [401, 'invalid_token'], 'another key');
+    assert.deepEqual(error(await w.credential(at, await w.requestWith({ jwt: [await w.proof()] }))), [401, 'invalid_token'], 'same key, another c_nonce');
+    assert.deepEqual(error(await w.credential(at, await w.requestWith({ jwt: [`${(await w.proof({ nonce })).slice(0, -4)}AAAA`] }))), [401, 'invalid_token'], 'a broken proof');
+    for (const v of w.puts) for (const secret of [compact, DIPLOMA.ho_ten, DIPLOMA.so_hieu_bang]) assert.equal(v.includes(secret), false, 'the store never holds the credential readable');
+    w.clock.advance(181);
+    assert.deepEqual(error(await w.credential(at, request)), [401, 'invalid_token'], 'not after the token expired');
+  });
+
+  test('LG-02: an encrypted retry may name a new response key; the credential is the same', async () => {
+    const w = await world();
+    const o = await w.newOffer();
+    const at = body(await w.token(o.code, o.txCode))['access_token'] as string;
+    const proofJwt = await w.proof();
+    const r1 = await w.credential(at, await w.requestWith({ jwt: [proofJwt] }));
+    const r2 = await w.credential(at, await w.requestWith({ jwt: [proofJwt] }));
+    assert.equal(r2.status, 200);
+    assert.deepEqual(body(r2), body(r1));
   });
 
   test('access token missing, expired, forged or of another key: 401 invalid_token with WWW-Authenticate', async () => {
@@ -454,7 +501,7 @@ describe('review fixes (GĐ5 review F5, F8 and notes)', () => {
       const wrong = o.txCode === '000000' ? '000001' : '000000';
       const results = await Promise.all(Array.from({ length: 100 }, (_, i) => w.token(o.code, i === 99 ? o.txCode : wrong)));
       if (results.some((r) => r.status === 200)) won++;
-      assert.equal((await w.issuer.offerStatus(o.offerId))?.status, 'expired');
+      assert.equal((await w.issuer.offerStatus(o.offerId))?.status, 'locked', 'ended by wrong PINs (LG-13)');
     }
     assert.equal(won, 0);
   });

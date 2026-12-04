@@ -161,15 +161,19 @@ export function createCredentials(ctx: WalletContext) {
      * else the previous check when that one said valid, else null (the row keeps one check time only).
      * `issuerDisplayName`, for a DID credential only: the CertNet trust registry name from this
      * re-check, null unless its issuer_trust check passed (no name is kept from an earlier check).
+     * `fresh: true` (the holder pressed "check again", LG-10): the status list is fetched now instead of
+     * using a copy held for up to 15 minutes (ADR-0019 section 1); when it cannot be fetched the held
+     * copy answers as on any check, until its exp.
      */
-    async refreshStatus(id: string): Promise<
+    async refreshStatus(id: string, options?: { fresh?: boolean }): Promise<
       | { ok: true; status: WalletCredentialStatus; checks: Check[]; checkedAt: string; lastValidAt: string | null; issuerDisplayName?: string | null }
       | WalletFailure
     > {
       const opened = await open(id);
       if (!opened.ok) return opened;
       const before = await ctx.vault.getMeta(id).catch(() => null);
-      const r = await verifyStoredCredential(opened.compact, verifyOptionsOf(ctx));
+      const checker: StatusChecker = options?.fresh === true ? { check: (ref, issuer) => ctx.statusChecker.check(ref, issuer, { fresh: true }) } : ctx.statusChecker;
+      const r = await verifyStoredCredential(opened.compact, verifyOptionsOf(ctx, checker));
       const statusCode = r.checks.find((c) => c.id === 'status')?.code;
       // The gateway not answering (DID_RESOLUTION_UNAVAILABLE) is "not checked yet", like a list that could not be read;
       // so is a DID credential in a wallet without dpki (core's DID_RESOLUTION_FAILED "not configured"): nothing was checked.

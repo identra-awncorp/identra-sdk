@@ -11,7 +11,7 @@ import {
   type Signer, type TrustEntry,
 } from '@identra/sdk-core';
 import { createWebCryptoSigner, generateWebCryptoKeyPair, webCryptoHasher, webCryptoRandom, webCryptoVerifier } from '@identra/sdk-core/webcrypto';
-import { createMemoryStateStore, createPresentationVerifier, MAX_RESPONSE_ATTEMPTS, type ProtocolStateStore } from '@identra/sdk-server';
+import { ALREADY_ANSWERED, createMemoryStateStore, createPresentationVerifier, MAX_RESPONSE_ATTEMPTS, type ProtocolStateStore } from '@identra/sdk-server';
 import { fakeClock } from './helpers.js';
 
 const ISS = 'https://api-identra.awncorp.vn/issuers/truong-mau';
@@ -255,7 +255,7 @@ describe('outcome for the server log, and "not mine"', () => {
     assert.deepEqual((await w.answer(s, { credential: [await w.present(s.payload, { nonce: 'n'.repeat(43) })] })).outcome, { sessionId: s.id, final: false, code: 'NONCE_MISMATCH' });
     const vp = await w.present(s.payload);
     assert.deepEqual((await w.answer(s, { credential: [vp] })).outcome, { sessionId: s.id, final: true, ok: true });
-    assert.equal(await w.verifier.handleResponse(s.requestId, form('response=x')), null, 'final: the request is gone');
+    assert.deepEqual((await w.verifier.handleResponse(s.requestId, form('response=x')))?.response.status, 400, 'final: another body is "already answered" (LG-17)');
     const f = await w.session();
     assert.deepEqual((await w.answer(f, { credential: [await w.present(f.payload, { disclose: ['ho_ten'] })] })).outcome, { sessionId: f.id, final: true, ok: false, code: 'QUERY_NOT_SATISFIED' });
     const race = await w.session();
@@ -272,5 +272,89 @@ describe('outcome for the server log, and "not mine"', () => {
     const other = await world();
     const mine = await other.session();
     assert.equal(await w.verifier.requestObject(mine.requestId), null, 'another verifier\'s request (separate stores here; one shared Redis keys by client_id)');
+  });
+});
+
+describe('a response after the session is final, a decline, a cancelled session (LG-14, LG-16, LG-17, LG-26)', () => {
+  const errorOf = (r: { body: string } | undefined) => (JSON.parse(r?.body ?? '{}') as { error?: string }).error;
+
+  test('the accepted body sent again gets 200 again; any other body 400 already_answered; neither counts nor changes the result', async () => {
+    const w = await world();
+    const s = await w.session();
+    const jwe = await w.encrypt(s.payload, { vp_token: { credential: [await w.present(s.payload)] }, state: s.payload.state });
+    assert.equal((await w.verifier.handleResponse(s.requestId, form(`response=${jwe}`)))?.response.status, 200);
+    const before = await w.verifier.session(s.id);
+    for (let i = 0; i < MAX_RESPONSE_ATTEMPTS + 2; i++) {
+      const again = await w.verifier.handleResponse(s.requestId, form(`response=${jwe}`));
+      assert.equal(again?.response.status, 200, 'the same JWE: the wallet whose answer was lost learns it arrived');
+      assert.deepEqual(again?.outcome, { sessionId: s.id, final: false });
+    }
+    const other = await w.verifier.handleResponse(s.requestId, form(`response=${await w.encrypt(s.payload, { vp_token: { credential: [await w.present(s.payload)] }, state: s.payload.state })}`));
+    assert.equal(other?.response.status, 400);
+    assert.equal(errorOf(other?.response), ALREADY_ANSWERED, 'a second wallet (or a re-signed answer) is told the request was answered');
+    assert.equal(errorOf((await w.verifier.handleResponse(s.requestId, form('response=garbage')))?.response), ALREADY_ANSWERED);
+    assert.deepEqual(await w.verifier.session(s.id), before, 'the result is untouched');
+  });
+
+  test('a session ended by the flood has no accepted body: later responses are the plain 400 (null here)', async () => {
+    const w = await world();
+    const s = await w.session();
+    for (let i = 0; i < MAX_RESPONSE_ATTEMPTS; i++) await w.answer(s, { credential: ['garbage'] });
+    assert.equal(await w.verifier.handleResponse(s.requestId, form('response=x')), null);
+  });
+
+  test('access_denied encrypted to the session key with the request state ends the session as declined, without a result', async () => {
+    const w = await world();
+    const s = await w.session();
+    const decline = await w.encrypt(s.payload, { error: 'access_denied', state: s.payload.state });
+    const handled = await w.verifier.handleResponse(s.requestId, form(`response=${decline}`));
+    assert.equal(handled?.response.status, 200);
+    assert.deepEqual(handled?.outcome, { sessionId: s.id, final: true, ok: false, code: 'ACCESS_DENIED' });
+    const done = await w.verifier.session(s.id);
+    assert.equal(done?.status, 'declined');
+    assert.equal(done?.result, undefined, 'a decline says nothing about any credential');
+    assert.equal(await w.verifier.requestObject(s.requestId), null, 'no longer served');
+    assert.equal((await w.verifier.handleResponse(s.requestId, form(`response=${decline}`)))?.response.status, 200, 'the same decline again');
+    const late = await w.encrypt(s.payload, { vp_token: { credential: [await w.present(s.payload)] }, state: s.payload.state });
+    assert.equal(errorOf((await w.verifier.handleResponse(s.requestId, form(`response=${late}`)))?.response), ALREADY_ANSWERED, 'a presentation after the decline');
+    assert.equal((await w.verifier.session(s.id))?.status, 'declined');
+  });
+
+  test('a decline that is not exactly that (another state, another error, extra members, unencrypted, another key) is refused and counted like garbage', async () => {
+    const w = await world();
+    const s = await w.session();
+    const other = await w.session();
+    const bad = [
+      await w.encrypt(s.payload, { error: 'access_denied', state: 'x'.repeat(43) }),
+      await w.encrypt(s.payload, { error: 'access_denied' }),
+      await w.encrypt(s.payload, { error: 'invalid_request', state: s.payload.state }),
+      await w.encrypt(s.payload, { error: 'access_denied', state: s.payload.state, vp_token: {} }),
+      await w.encrypt(other.payload, { error: 'access_denied', state: s.payload.state }),
+      'error=access_denied',
+    ];
+    for (const [i, body] of bad.entries()) {
+      const r = await w.verifier.handleResponse(s.requestId, form(body.includes('=') ? body : `response=${body}`));
+      assert.equal(r?.response.status, 400, `case ${i}`);
+      assert.equal(r?.outcome.final, false, `case ${i}`);
+    }
+    assert.equal((await w.verifier.session(s.id))?.status, 'request_retrieved');
+    for (let i = bad.length; i < MAX_RESPONSE_ATTEMPTS; i++) await w.answer(s, { credential: ['garbage'] });
+    assert.equal((await w.verifier.session(s.id))?.status, 'failed', 'they count towards TOO_MANY_ATTEMPTS');
+  });
+
+  test('cancelSession ends an open session at once (expired, nothing served or accepted); a final one is not touched', async () => {
+    const w = await world();
+    const s = await w.session();
+    assert.equal(await w.verifier.cancelSession(s.id), true);
+    assert.equal((await w.verifier.session(s.id))?.status, 'expired');
+    assert.equal(await w.verifier.requestObject(s.requestId), null);
+    assert.equal((await w.answer(s, { credential: [await w.present(s.payload)] })).outcome, null, 'a late wallet gets the plain 400');
+    assert.equal(await w.verifier.cancelSession(s.id), false, 'twice');
+    const done = await w.session();
+    assert.equal((await w.answer(done, { credential: [await w.present(done.payload)] })).status, 200);
+    assert.equal(await w.verifier.cancelSession(done.id), false);
+    assert.equal((await w.verifier.session(done.id))?.status, 'verified');
+    assert.equal(await w.verifier.cancelSession('AAAAAAAAAAAAAAAAAAAAAA'), false);
+    assert.equal(await w.verifier.cancelSession('../x'), false);
   });
 });

@@ -704,7 +704,7 @@ wallet.credentials.list() → CredentialSummary[]            // metadata only, n
 // CredentialSummary = { id, vct, issuerUri, trustPath: 'x509' | 'did', issuerDid: string | null, status, statusCheckedAt, createdAt }
 // CredentialDetails = CredentialSummary & { issuerName /* null on the DID path */, issuerDisplayName? /* DID path only */, iat, claims }
 wallet.credentials.get(id) → { ok: true, credential: CredentialDetails } | WalletFailure
-wallet.credentials.refreshStatus(id) → { ok: true, status, checks, checkedAt, lastValidAt, issuerDisplayName? /* DID path only */ } | WalletFailure
+wallet.credentials.refreshStatus(id, { fresh? }) → { ok: true, status, checks, checkedAt, lastValidAt, issuerDisplayName? /* DID path only */ } | WalletFailure   // fresh: section 12
 wallet.credentials.remove(id) → { ok: true } | WalletFailure   // row and key
 // WalletFailure = { ok: false, code: WalletErrorCode, checks? }
 ```
@@ -1029,7 +1029,8 @@ wallet.presentations.resolve(qrText) → { ok: true, request: ResolvedPresentati
 //   pinned: { credentialId, claimSetIndex, sends } | null }
 wallet.presentations.submit(request, { credentialId, claimSetIndex, allowUntrusted? })
   → { ok: true } | WalletFailure | { ok: false, code: 'DID_RESOLUTION_UNAVAILABLE', delivered: true }
-wallet.presentations.decline(request) → { ok: true } | WalletFailure   // local only, no network call
+  | { ok: false, code: 'NETWORK_ERROR', notSent: true }   // 04/12: section 12
+wallet.presentations.decline(request) → Promise<{ ok: true, notified: boolean } | WalletFailure>   // 04/12: tells a trusted verifier (section 12)
 ```
 
 - QR: exactly `openid4vp://?client_id=x509_hash:<43 base64url>&request_uri=<https URL>`
@@ -1572,3 +1573,68 @@ Known limitations:
   presented there recently.
 - Wallets and verifiers outside Identra that follow only the SD-JWT VC draft or
   HAIP cannot verify DID-path credentials (ADR-0020, "Kết quả kiểm chuẩn").
+
+## 12. Changes of 04/12/2026 (flow audit, findings LG-nn)
+
+Where this section and an earlier one disagree, this one holds. The ADRs carry the reasons:
+ADR-0010 and ADR-0011 (addenda of 04/12/2026), ADR-0020 for the M1 rule.
+
+Issuance (section 8):
+- **Same request, same credential (LG-02).** After a successful credential response the issuer keeps,
+  for the access token's lifetime (300 s), the thumbprint of the proof key, the SHA-256 of the proof's
+  `c_nonce` and the credential, AES-256-GCM-sealed under a key derived from the token's `jti` (the
+  store holds only `jti` hashes, so the store alone cannot read it). A credential request whose token
+  is already spent is answered with THAT credential (200, wrapped in this request's response
+  encryption) when its proof verifies (signature, `aud`, `iat`), is by the same key, names the same
+  `c_nonce` and the same configuration; anything else is `401 invalid_token` as before. Nothing new
+  is issued, allocated or recorded. "One credential per token" stands.
+- The wallet keeps a credential request that got NO answer (network failure, timeout) with its key
+  and proof and, while the token lives, sends exactly that request again on the next `accept`; a 503
+  (nothing spent) is answered with a new key and proof as before. `discard` deletes the kept key.
+- **DID issuer recognised before the PIN (LG-02).** `offers.resolve` of an offer whose metadata
+  declares `identra_issuer_did` asks the CertNet trust registry (`lookupIssuer(did, vct)`) once:
+  not recognised → `ISSUER_NOT_TRUSTED`, no usable answer → `TRUST_LIST_UNAVAILABLE`; nothing is
+  spent. The receipt check is unchanged.
+- **Locked offer (LG-13).** A fifth wrong PIN also sets `locked:<offerId>`: `offerStatus` reads
+  `locked` (new `OfferStatus`), `offer()` answers `404 {"error":"offer_locked"}` instead of
+  `not_found`. The wallet maps it to the new code `OFFER_LOCKED` (resolve and after `invalid_grant`).
+
+Presentation (section 9):
+- **New session status `declined` (LG-14).** A response whose JWE (to the session key) decrypts to
+  exactly `{ error: "access_denied", state: <the request's state>, error_description? }` makes the
+  session final as `declined`, without a result (outcome code `ACCESS_DENIED`). Anything else that is
+  not a presentation is refused and counted as before. Only someone who fetched the request object
+  can send it (it needs `state` and the session key); anyone holding the QR can, so `declined` says
+  nothing about any credential. sdk-client: `declined` is terminal and carries no `result`.
+- **The accepted response again (LG-16).** The verifier keeps the SHA-256 of the body that made the
+  session final (30 minutes). The same body again → `200 {}` (counts nothing, changes nothing); any
+  other body → `400 {"error":"already_answered"}` (LG-17); a session ended by `TOO_MANY_ATTEMPTS` or
+  cancelled has no accepted body (plain `400 invalid_request`).
+- **Cancel (LG-26).** `cancelSession(id)` ends a session that is not final: request object, key and
+  open marker gone; it reads `expired`. sdk-client `cancelSession(id)` → `DELETE
+  /v1/verification/sessions/:id`.
+- Wallet `submit`: the pin now also holds the response last sent (`jwe`) and the request parameters it
+  was made for; a retry with unchanged parameters sends those very bytes again (so a verifier that
+  accepted them answers 200 and the wallet reports `{ ok: true }`), otherwise signs anew (same
+  credential and claims, as before). After a 5xx or a network failure the resolved object itself
+  stays usable for that retry; after a 4xx it is forgotten and a later send signs anew.
+  `400 already_answered` → `REQUEST_ANSWERED` (pinned, object forgotten).
+- **Certainly not sent (LG-07).** The app's fetch may throw `NotSentError` (exported) when it KNOWS
+  nothing was sent (the platform reports the device offline before the request is made); Node's
+  `ENOTFOUND`, `EAI_AGAIN` and `ECONNREFUSED` (also inside `cause` / an `AggregateError` of only
+  those) count the same. `submit` then returns `{ ok: false, code: 'NETWORK_ERROR', notSent: true }`:
+  no pin, no send counted, the object stays usable with any offered choice. Every other failure once
+  the POST started still pins (M1, ADR-0020). A browser's or React Native's "network request failed"
+  is never treated as not sent.
+- `decline` is async: it forgets the object as before and then, only when the verifier is trusted,
+  the request has not expired and nothing was delivered for it (no pin), POSTs the error response
+  above once; `notified` is whether the verifier answered 200. Failures are swallowed.
+- A request URI answered `404` at `resolve` is `REQUEST_EXPIRED` (answered, cancelled or expired), no
+  longer `REQUEST_INVALID` (LG-30).
+
+Credentials:
+- `refreshStatus(id, { fresh: true })` (LG-10): the status list is fetched now (core
+  `StatusChecker.check(ref, issuer, { fresh: true })`, the token cache's `force`), not taken from a
+  copy younger than 15 minutes; when the fetch fails the held copy answers until its `exp`, as on any
+  check. New wallet codes: `OFFER_LOCKED`, `ISSUER_NOT_TRUSTED` (issuance), `REQUEST_ANSWERED`;
+  core codes `OFFER_LOCKED`, `REQUEST_ANSWERED`, `ACCESS_DENIED`.

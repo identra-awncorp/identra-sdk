@@ -84,7 +84,12 @@ export interface StatusChecker {
    * 'unavailable' = no valid list could be obtained or it failed any check (fail-closed, ADR-0013).
    * The issuer is the organisation of an X.509 issuer (`maToChuc`) or the DID of a DID issuer (ADR-0020 section 6).
    */
-  check(ref: { uri: string; idx: number }, issuer: { maToChuc: string } | { did: string }): Promise<'valid' | 'revoked' | 'suspended' | 'unavailable'>;
+  check(
+    ref: { uri: string; idx: number },
+    issuer: { maToChuc: string } | { did: string },
+    /** `fresh`: refetch the list now instead of using a held copy that is still fresh (the holder asked to check again). */
+    options?: { fresh?: boolean },
+  ): Promise<'valid' | 'revoked' | 'suspended' | 'unavailable'>;
 }
 
 export interface TrustEntry {

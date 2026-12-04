@@ -2,7 +2,7 @@
 // (ADR-0010, vc-api.md section 4, docs/architecture.md section 8). Every protocol operation returns
 // a ready HTTP response and never throws for bad input from the network; it throws only when a
 // dependency (state store, callbacks, signer) fails.
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   base64UrlDecode, base64UrlEncode, isCertNetDid, issueDiploma, jwkThumbprint, normalizeEcPublicJwk, splitDidUrl, utf8Encode, VCT,
   type Clock, type DiplomaClaims, type EcPublicJwk, type Hasher, type RandomSource, type Signer, type Verifier,
@@ -83,7 +83,8 @@ export interface CredentialIssuerConfig {
   lifetimes?: { offerSeconds?: number; accessTokenSeconds?: number; nonceSeconds?: number };
 }
 
-export type OfferStatus = 'pending' | 'issued' | 'expired';
+/** `locked`: ended by MAX_TX_CODE_ATTEMPTS wrong PINs (someone holding the QR tried PINs); `expired` covers every other end. */
+export type OfferStatus = 'pending' | 'issued' | 'expired' | 'locked';
 
 export interface CredentialIssuer {
   metadata(): HttpResponse;
@@ -91,6 +92,7 @@ export interface CredentialIssuer {
   jwks(): HttpResponse;
   /** The PIN is returned here once and stored only as a keyed hash. */
   createOffer(input: { subjectRef: string; configurationId: string }): Promise<{ offerId: string; offerUri: string; txCode: string; expiresAt: string }>;
+  /** The offer while it lives; once gone 404 `offer_locked` when wrong PINs ended it, else 404 `not_found`. */
   offer(offerId: string): Promise<HttpResponse>;
   /** Ends an offer at once: the code no longer redeems and the status reads `expired`. Safe on a used, expired or unknown offer. */
   cancelOffer(offerId: string): Promise<void>;
@@ -102,9 +104,29 @@ export interface CredentialIssuer {
 }
 
 interface OfferRecord { offer: unknown; code: string; subjectRef: string; configurationId: string; pinMac: string; expiresAt: number }
-/** Written once at creation; `issued:<offerId>` and `ended:<offerId>` are separate keys, so no update can overwrite another. */
+/** Written once at creation; `issued:<offerId>`, `ended:<offerId>` and `locked:<offerId>` are separate keys, so no update can overwrite another. */
 interface StatusRecord { subjectRef: string; createdAt: number; expiresAt: number }
 interface TokenRecord { offerId: string; subjectRef: string; configurationId: string }
+/**
+ * What was issued for an access token, kept for the token's lifetime so that the same credential
+ * request sent again (its answer was lost) gets the same credential (LG-02): the thumbprint of the
+ * proof key, the SHA-256 of the proof's c_nonce, and the credential encrypted with a key derived from
+ * the token's jti (the store holds only jti hashes, so its contents alone do not read it).
+ */
+interface IssuedRecord { configurationId: string; cnfThumbprint: string; nonceHash: string; iv: string; tag: string; sealed: string }
+
+const sealKey = (jti: string) => createHash('sha256').update(`identra-credential-retry:${jti}`, 'utf8').digest();
+function seal(jti: string, compact: string): Pick<IssuedRecord, 'iv' | 'tag' | 'sealed'> {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', sealKey(jti), iv);
+  const sealed = Buffer.concat([c.update(compact, 'utf8'), c.final()]);
+  return { iv: iv.toString('base64url'), tag: c.getAuthTag().toString('base64url'), sealed: sealed.toString('base64url') };
+}
+function unseal(jti: string, r: IssuedRecord): string {
+  const d = createDecipheriv('aes-256-gcm', sealKey(jti), Buffer.from(r.iv, 'base64url'));
+  d.setAuthTag(Buffer.from(r.tag, 'base64url'));
+  return Buffer.concat([d.update(Buffer.from(r.sealed, 'base64url')), d.final()]).toString('utf8');
+}
 
 const mac = (key: Uint8Array, pin: string) => createHmac('sha256', key).update(pin, 'utf8').digest();
 const NONCE = /^[A-Za-z0-9_-]{22}$/;
@@ -157,7 +179,7 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
   /** Seconds the status of an offer created at `createdAt` stays readable (0 when it no longer is). */
   const statusLeft = (createdAt: number) => Math.ceil((createdAt + OFFER_STATUS_SECONDS * 1000 - clock.now().getTime()) / 1000);
   /** Sets a status flag (`issued` or `ended`) of an existing offer; each flag is its own key. */
-  async function flag(kind: 'issued' | 'ended', offerId: string, value: string): Promise<void> {
+  async function flag(kind: 'issued' | 'ended' | 'locked', offerId: string, value: string): Promise<void> {
     const s = await read<StatusRecord>(key('status', offerId));
     const left = s ? statusLeft(s.createdAt) : 0;
     if (left > 0) await store.put(key(kind, offerId), value, left);
@@ -174,6 +196,37 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
     const r = oauthError(503, 'temporarily_unavailable', 'the service is temporarily unavailable, try again');
     return { ...r, headers: { ...r.headers, 'Retry-After': '1' } };
   };
+
+  /**
+   * The credential already issued for this token (LG-02), for a request that is the same as the one
+   * that got it: a valid proof (verifyProof: signature, aud, iat) by the same key with the same
+   * c_nonce. Its response encryption may differ (a fresh key per attempt). Null when nothing was
+   * issued for the token or the request is not the same: the caller answers 401 as before. Nothing
+   * new is issued, signed or recorded.
+   */
+  async function sameAgain(jti: string, request: HttpRequest): Promise<HttpResponse | null> {
+    let record: IssuedRecord | null;
+    try {
+      record = await read<IssuedRecord>(await hashedKey('issued-for', jti));
+    } catch {
+      return unavailable();
+    }
+    if (!record || request.body.length > MAX_BODY_BYTES) return null;
+    const parsed = await lib.parseCredentialRequest({ contentType: contentType(request), body: request.body });
+    if (!parsed.ok || parsed.configurationId !== record.configurationId || parsed.draftProof || parsed.otherProofs || parsed.jwtProofs.length !== 1) return null;
+    const proof = await verifyProof(parsed.jwtProofs[0], { issuerUri, verifier, now: clock.now() });
+    if (!proof.ok || (await jwkThumbprint(proof.jwk, hasher)) !== record.cnfThumbprint) return null;
+    if (base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))) !== record.nonceHash) return null;
+    let encryption: { jwk: EcPublicJwk & { alg: 'ECDH-ES' }; enc: JweEnc } | null = null;
+    if (parsed.responseEncryption) {
+      const { jwk, enc } = parsed.responseEncryption;
+      const publicJwk = normalizeEcPublicJwk(jwk);
+      if (!contentType(request).startsWith('application/jwt') || !publicJwk || (jwk as { alg?: unknown }).alg !== 'ECDH-ES' || (enc !== 'A256GCM' && enc !== 'A128GCM')) return null;
+      encryption = { jwk: { ...publicJwk, alg: 'ECDH-ES' }, enc };
+    }
+    const response = await lib.credentialResponse(unseal(jti, record), encryption);
+    return { status: 200, headers: { 'Content-Type': response.contentType, 'Cache-Control': 'no-store' }, body: response.body };
+  }
 
   return {
     metadata: () => ok(issuerDid === null ? lib.credentialIssuerMetadata : { ...lib.credentialIssuerMetadata, identra_issuer_did: issuerDid }),
@@ -198,7 +251,10 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
 
     async offer(offerId) {
       const record = ID.test(offerId) ? await read<OfferRecord>(key('offer', offerId)) : null;
-      if (!record || record.expiresAt <= clock.now().getTime()) return jsonResponse(404, { error: 'not_found' });
+      if (!record || record.expiresAt <= clock.now().getTime()) {
+        const locked = ID.test(offerId) && (await store.get(key('locked', offerId))) !== null;
+        return jsonResponse(404, { error: locked ? 'offer_locked' : 'not_found' });
+      }
       return ok(record.offer);
     },
 
@@ -211,6 +267,7 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       if (!s) return null;
       const credentialId = await store.get(key('issued', offerId));
       if (credentialId !== null) return { status: 'issued', subjectRef: s.subjectRef, credentialId };
+      if ((await store.get(key('locked', offerId))) !== null) return { status: 'locked', subjectRef: s.subjectRef };
       const ended = (await store.get(key('ended', offerId))) !== null;
       return { status: ended || s.expiresAt <= clock.now().getTime() ? 'expired' : 'pending', subjectRef: s.subjectRef };
     },
@@ -243,7 +300,10 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       if (attempt > MAX_TX_CODE_ATTEMPTS) return invalidGrant;
       const given = mac(keys.pinKey, txCode);
       if (!/^[0-9]{6}$/.test(txCode) || !timingSafeEqual(given, base64UrlDecode(record.pinMac))) {
-        if (attempt === MAX_TX_CODE_ATTEMPTS) await endOffer(offerId);
+        if (attempt === MAX_TX_CODE_ATTEMPTS) {
+          await flag('locked', offerId, '1');
+          await endOffer(offerId);
+        }
         return invalidGrant;
       }
       // Single use: of concurrent requests with the right PIN, only the one that takes the offer wins.
@@ -280,7 +340,9 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
         return unavailable();
       }
       const invalidToken = oauthError(401, 'invalid_token', 'the access token is not valid');
-      if (tokenKey === null || !token) return invalidToken;
+      if (tokenKey === null) return invalidToken;
+      // Spent: the same request again (same proof, so the same key and c_nonce) gets the same credential.
+      if (!token) return (await sameAgain(jti!, request)) ?? invalidToken;
       if (request.body.length > MAX_BODY_BYTES) return oauthError(400, 'invalid_credential_request', 'the request is too large');
 
       const encrypted = contentType(request).startsWith('application/jwt');
@@ -313,7 +375,7 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
         return unavailable();
       }
       if (nonceTaken === null) return oauthError(400, 'invalid_nonce', 'the c_nonce is unknown, expired or used');
-      if (tokenTaken === null) return invalidToken;
+      if (tokenTaken === null) return (await sameAgain(jti!, request)) ?? invalidToken;
 
       // Order of effects (architecture section 8): a failure from here on throws; the token is spent,
       // an allocated status index stays reserved and unused, and the offer is not marked issued.
@@ -327,6 +389,12 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
       const { credentialId } = await config.credentials[token.configurationId]!.onIssued({
         offerId: token.offerId, subjectRef: token.subjectRef, statusUri: status.uri, statusIdx: status.idx, cnfThumbprint, issuedAt,
       });
+      try {
+        const record: IssuedRecord = { configurationId: token.configurationId, cnfThumbprint, nonceHash: base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))), ...seal(jti!, compact) };
+        await store.put(await hashedKey('issued-for', jti!), JSON.stringify(record), tokenSeconds);
+      } catch {
+        // Without it a lost answer cannot be fetched again (401 as before); the credential is issued.
+      }
       try {
         await flag('issued', token.offerId, credentialId);
       } catch {

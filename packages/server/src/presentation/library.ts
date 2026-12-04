@@ -87,6 +87,27 @@ export async function parseResponse(o: { form: Record<string, string>; requestPa
 }
 
 /**
+ * True when `response` is the OpenID4VP error response `access_denied` for this request, sent the
+ * way our wallet sends it: a compact JWE to the session key (decryptCompact) whose plaintext is a
+ * JSON object of exactly `error` = `access_denied`, the request's `state`, and optionally a string
+ * `error_description`. Anything else (garbage, another key, another state or error) is false.
+ */
+export async function isDeclined(o: { response: string; requestPayload: Record<string, unknown>; privateJwk: JWK }): Promise<boolean> {
+  const plaintext = await decryptCompact(o.response, o.privateJwk);
+  if (plaintext === null) return false;
+  let body: unknown;
+  try {
+    body = JSON.parse(plaintext);
+  } catch {
+    return false;
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return false;
+  const { error, state, error_description: description, ...rest } = body as Record<string, unknown>;
+  const expected = o.requestPayload['state'];
+  return Object.keys(rest).length === 0 && error === 'access_denied' && typeof expected === 'string' && state === expected && (description === undefined || typeof description === 'string');
+}
+
+/**
  * The index of the first claim set of `query` (the verifier's order of preference) that the
  * verified claims of a presentation satisfy, or null.
  */

@@ -117,11 +117,31 @@ function trackTimers() {
   };
 }
 
-test('isTerminalStatus is true for verified, failed and expired only', () => {
+test('isTerminalStatus is true for verified, failed, declined and expired only', () => {
   assert.deepEqual(
-    (['pending', 'request_retrieved', 'verified', 'failed', 'expired'] as const).map(isTerminalStatus),
-    [false, false, true, true, true],
+    (['pending', 'request_retrieved', 'verified', 'failed', 'declined', 'expired'] as const).map(isTerminalStatus),
+    [false, false, true, true, true, true],
   );
+});
+
+test('LG-14: watchSession ends on declined, which carries no result; a declined session with a result is malformed', async () => {
+  const w = watch([pending(), res(200, session('request_retrieved')), res(200, session('declined'))]);
+  const s = await w.promise;
+  assert.equal(s.status, 'declined');
+  assert.equal(s.result, undefined);
+  assert.deepEqual(w.updates.map((u) => u.status), ['pending', 'request_retrieved', 'declined']);
+  const f = fakeFetch([res(200, session('declined', { result: okResult }))]);
+  await assert.rejects(createVerifierClient({ baseUrl: BASE, fetch: f.fetch }).getSession(ID), { kind: 'malformed', message: 'malformed session response: result' });
+});
+
+test('LG-26: cancelSession sends DELETE to the session route without cookies; an HTTP error is reported', async () => {
+  const f = fakeFetch([res(200, { id: ID, status: 'expired' })]);
+  await createVerifierClient({ baseUrl: BASE, fetch: f.fetch }).cancelSession(ID);
+  assert.equal(f.calls[0]!.url, `${BASE}/v1/verification/sessions/${ID}`);
+  assert.equal(f.calls[0]!.init.method, 'DELETE');
+  assert.equal(f.calls[0]!.init.credentials, 'omit');
+  const g = fakeFetch([res(429, { statusCode: 429, code: 'RATE_LIMITED', message: 'x' })]);
+  await assert.rejects(createVerifierClient({ baseUrl: BASE, fetch: g.fetch }).cancelSession(ID), { kind: 'rate_limited', status: 429 });
 });
 
 test('serverClockOffset is server minus local time', () => {

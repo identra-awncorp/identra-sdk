@@ -184,7 +184,7 @@ describe('request objects the wallet refuses before anything is shown', () => {
 });
 
 describe('submit', () => {
-  test('key-store refusals map to wallet codes; an expired request is not answered; decline is local', async () => {
+  test('key-store refusals map to wallet codes; an expired request is not answered; decline forgets the request and tells a trusted verifier (LG-14)', async () => {
     const { world, verifier, w, ids } = await setup();
     const fresh = async () => {
       const r = await w.wallet.presentations.resolve((await newSession(verifier)).qr);
@@ -212,9 +212,9 @@ describe('submit', () => {
     assert.deepEqual(await w.wallet.presentations.submit(late, { credentialId: ids[0]!, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_EXPIRED' });
     const declined = await fresh();
     await assert.rejects(w.wallet.presentations.submit(declined, { credentialId: ids[0]!, claimSetIndex: 2 }), TypeError);
-    assert.deepEqual(w.wallet.presentations.decline(declined), { ok: true });
+    assert.deepEqual(await w.wallet.presentations.decline(declined), { ok: true, notified: true }, 'LG-14: the verifier is told');
     assert.deepEqual(await w.wallet.presentations.submit(declined, { credentialId: ids[0]!, claimSetIndex: 1 }), { ok: false, code: 'REQUEST_INVALID' });
-    assert.deepEqual(w.wallet.presentations.decline(declined), { ok: false, code: 'REQUEST_INVALID' });
+    assert.deepEqual(await w.wallet.presentations.decline(declined), { ok: false, code: 'REQUEST_INVALID' });
     // Single use: a second submit, even with another claim set, sends nothing.
     const once = await fresh();
     listener.requests.length = 0;

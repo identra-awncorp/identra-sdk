@@ -44,4 +44,4 @@ export { WalletErrorCodes, type WalletErrorCode, type WalletFailure } from './wa
 export { MAX_DID_LENGTH, REQUIRED_CLAIMS, type AcceptFailure, type AcceptResult, type DisplayEntry, type ResolvedOffer } from './wallet/issuance.js';
 export type { CredentialDetails, CredentialSummary, WalletCredentialStatus } from './wallet/credentials.js';
 export { MAX_PRESENTATION_PINS, MAX_PRESENTATION_SENDS, type PresentationMatch, type ResolvedPresentation, type VerifierIdentity } from './wallet/presentation.js';
-export { DEFAULT_MAX_BYTES, PROTOCOL_MAX_BYTES, PROTOCOL_TIMEOUT_MS } from './wallet/fetch.js';
+export { DEFAULT_MAX_BYTES, NotSentError, PROTOCOL_MAX_BYTES, PROTOCOL_TIMEOUT_MS } from './wallet/fetch.js';

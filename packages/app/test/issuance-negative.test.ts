@@ -93,14 +93,15 @@ describe('PIN and offer lifetime', () => {
     assert.equal((await w.wallet.offers.accept(offer, { txCode })).ok, true);
   });
 
-  test('5 wrong PINs destroy the offer: the fifth and every later attempt are OFFER_EXPIRED', async () => {
+  test('5 wrong PINs destroy the offer: the fifth and every later attempt, and a new scan, are OFFER_LOCKED (LG-13)', async () => {
     const world = await createWorld(listener);
     const w = world.newWallet();
-    const { offer, txCode } = await resolvedOffer(world, w);
+    const { offer, txCode, offerUri } = await resolvedOffer(world, w);
     const codes = [];
     for (let i = 0; i < 5; i++) codes.push(((await w.wallet.offers.accept(offer, { txCode: otherPin(txCode) })) as { code: string }).code);
-    assert.deepEqual(codes, ['TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'OFFER_EXPIRED']);
-    assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'OFFER_EXPIRED', retryable: false, codeRedeemed: false });
+    assert.deepEqual(codes, ['TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'TX_CODE_WRONG', 'OFFER_LOCKED']);
+    assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'OFFER_LOCKED', retryable: false, codeRedeemed: false });
+    assert.deepEqual(await world.newWallet().wallet.offers.resolve(offerUri), { ok: false, code: 'OFFER_LOCKED' }, 'the student scanning afterwards learns why');
     nothingLeft(w);
   });
 
@@ -252,10 +253,12 @@ describe('a malicious or failing issuer after the wallet key exists: exact code,
       const { offer, txCode } = await resolvedOffer(world, w);
       failing = true;
       assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'ISSUER_ERROR', retryable: true, codeRedeemed }, `${op} ${part}`);
+      // A 503 says nothing was spent: the request is not kept (only one without an answer is, LG-02).
       nothingLeft(w);
       assert.equal(world.issued.length, 0);
       failing = false;
       assert.equal((await w.wallet.offers.accept(offer, { txCode })).ok, true, `${op} ${part}: retry`);
+      assert.deepEqual([w.rows.size, w.secrets.size], [1, 1], `${op} ${part}: the same key, one credential`);
     }
   });
 });
@@ -479,8 +482,10 @@ describe('resumable accept (app review A)', () => {
       const w = failingOnce(world, suffix);
       const { offer, txCode } = await resolvedOffer(world, w);
       assert.deepEqual(await w.wallet.offers.accept(offer, { txCode }), { ok: false, code: 'NETWORK_ERROR', retryable: true, codeRedeemed: true }, suffix);
-      assert.equal(w.secrets.size, 0);
+      // Without an answer to the credential request its key is kept for the identical resend (LG-02).
+      assert.equal(w.secrets.size, suffix === '/credential' ? 1 : 0, suffix);
       assert.equal((await w.wallet.offers.accept(offer, { txCode })).ok, true, suffix);
+      assert.equal(w.secrets.size, 1, `${suffix}: one key in all`);
       assert.deepEqual([count(TOKEN), count(CREDENTIAL_POST)], [1, 1], suffix);
     }
   });

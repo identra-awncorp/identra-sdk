@@ -71,7 +71,8 @@ export function createStatusListChecker(options: {
   });
 
   return {
-    async check(ref, issuer) {
+    async check(ref, issuer, options) {
+      const force = options?.fresh === true;
       try {
         if (typeof ref?.uri !== 'string' || !ref.uri.startsWith('https://')) return 'unavailable';
         if (!Number.isSafeInteger(ref.idx) || ref.idx < 0 || ref.idx >= STATUS_LIST_ENTRIES) return 'unavailable';
@@ -79,7 +80,7 @@ export function createStatusListChecker(options: {
         if (maToChuc !== undefined && did !== undefined) return 'unavailable';
         if (did !== undefined) {
           if (!didResolver || !isCertNetDid(did)) return 'unavailable';
-          const held = await cache.get(keyOf('did', did, ref.uri));
+          const held = await cache.get(keyOf('did', did, ref.uri), { force });
           if (!held || !('kid' in held.signer)) return 'unavailable';
           // Re-checked on every use: the key must still be an assertionMethod key of the DID.
           const key = await resolveDidVerificationKey(held.signer.kid, didResolver);
@@ -87,7 +88,7 @@ export function createStatusListChecker(options: {
           return ANSWERS[held.list.getStatus(ref.idx)] ?? 'unavailable';
         }
         if (typeof maToChuc !== 'string' || maToChuc === '') return 'unavailable';
-        const held = await cache.get(keyOf('x509', maToChuc, ref.uri));
+        const held = await cache.get(keyOf('x509', maToChuc, ref.uri), { force });
         if (!held || !('fingerprint' in held.signer)) return 'unavailable';
         // Re-checked on every use: the signer may have left the trust list since, and the list
         // must be signed by the organisation that issued this credential.

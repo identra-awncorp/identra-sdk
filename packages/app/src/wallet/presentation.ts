@@ -3,7 +3,8 @@
 // resolve: QR -> request object (GET, the QR's origin only) -> our checks of the JWS, the
 // certificate chain and the client_id -> trust lookup -> DCQL match against the vault. Nothing is
 // signed and no key is touched. submit: presentation of exactly the chosen claim set, KB-JWT bound
-// to client_id and nonce, encrypted to the session key, POSTed to response_uri. decline: local only.
+// to client_id and nonce, encrypted to the session key, POSTed to response_uri. decline: forgets the
+// request and, for a trusted verifier when nothing was delivered, POSTs the OpenID4VP error response.
 import {
   base64UrlDecode, claimSetsNested, createPresentation, decodeCredentialUnverified, normalizeEcPublicJwk, UNSAFE_DISPLAY_TEXT, utf8Decode, utf8Encode,
   type EcPublicJwk, type ErrorCode,
@@ -80,8 +81,25 @@ export interface ResolvedPresentation {
   pinned: { credentialId: string; claimSetIndex: number; sends: number } | null;
 }
 
-/** What the verifier received for a request: the only thing the wallet will send it again, at most MAX_PRESENTATION_SENDS times in all. */
-interface Pin { credentialId: string; claimSetIndex: number; claims: string[]; sends: number; until: number }
+/**
+ * The answer of `submit`. With NETWORK_ERROR, `notSent: true` when the response certainly never left
+ * the phone (offline, name not resolved, connection refused: WalletFetchError.notSent): nothing is
+ * pinned or counted and the same object may be submitted again with any offered choice. Every other
+ * failure after the POST started pins the request (M1); after a 5xx or a network failure (the
+ * verifier may have accepted it and the answer was lost) the object is kept for a resend of the same
+ * response while sends are left (LG-16); after a 4xx (REQUEST_ANSWERED among them) it is not.
+ */
+export type SubmitResult = { ok: true } | (WalletFailure & { delivered?: true; notSent?: true });
+
+/**
+ * What the verifier received for a request: the only thing the wallet will send it again, at most
+ * MAX_PRESENTATION_SENDS times in all. `jwe` is the very response sent (LG-16): sent again unchanged
+ * while the request's nonce, state, response_uri and key are those it was made for (`jweFor`), so a
+ * verifier that already accepted it answers 200 again; otherwise the same claims are signed anew.
+ */
+interface Pin { credentialId: string; claimSetIndex: number; claims: string[]; sends: number; until: number; jwe: string; jweFor: string }
+/** The request parameters a response is made for. */
+const responseFor = (s: RequestState) => JSON.stringify([s.nonce, s.state ?? null, s.responseUri, s.encryptionJwk]);
 
 interface RequestState {
   /** The request as the user met it: the verifier (client_id, which the request object's certificate must match) and the QR's request_uri. */
@@ -175,11 +193,11 @@ export function createPresentations(ctx: WalletContext) {
     return pin !== undefined && (pin.sends >= MAX_PRESENTATION_SENDS || pin.credentialId !== choice.credentialId || !sameClaims(s.claimSets[choice.claimSetIndex]!, pin.claims));
   };
   /** A new pin for what was just delivered; null when MAX_PRESENTATION_PINS live pins are held. */
-  const newPin = (s: RequestState, choice: { credentialId: string; claimSetIndex: number }): Pin | null => {
+  const newPin = (s: RequestState, choice: { credentialId: string; claimSetIndex: number }, jwe: string): Pin | null => {
     const now = ctx.clock.now().getTime();
     for (const [k, p] of pins) if (now >= p.until) pins.delete(k);
     if (pins.size >= MAX_PRESENTATION_PINS) return null;
-    const pin = { credentialId: choice.credentialId, claimSetIndex: choice.claimSetIndex, claims: [...s.claimSets[choice.claimSetIndex]!], sends: 1, until: now + PIN_MS };
+    const pin = { credentialId: choice.credentialId, claimSetIndex: choice.claimSetIndex, claims: [...s.claimSets[choice.claimSetIndex]!], sends: 1, until: now + PIN_MS, jwe, jweFor: responseFor(s) };
     pins.set(s.key, pin);
     return pin;
   };
@@ -308,8 +326,9 @@ export function createPresentations(ctx: WalletContext) {
       let checked: Awaited<ReturnType<typeof checkJar>> | undefined;
       let refused: unknown;
       let fetchFailure: WalletErrorCode | undefined;
+      let answered: number | undefined;
       const recording = async (url: string, init?: Parameters<typeof deps.fetch>[1]) =>
-        deps.fetch(url, init).catch((e: unknown) => {
+        deps.fetch(url, init).then((r) => ((answered = r.status), r), (e: unknown) => {
           if (e instanceof WalletFetchError) fetchFailure = e.code === 'ISSUER_ERROR' ? C.VERIFIER_ERROR : e.code;
           throw e;
         });
@@ -326,7 +345,9 @@ export function createPresentations(ctx: WalletContext) {
       } catch (e) {
         // The library swallows fetch errors and our own refusal; report what we recorded.
         if (refused) throw refused;
-        throw new Fail(fetchFailure ?? (failureOf(e).code === 'ISSUER_ERROR' ? C.REQUEST_INVALID : failureOf(e).code));
+        // 404: the verifier no longer serves it (answered, cancelled or expired), not a bad request (LG-30).
+        const f = failureOf(e);
+        throw new Fail(fetchFailure ?? (answered === 404 ? C.REQUEST_EXPIRED : f.code === 'ISSUER_ERROR' ? C.REQUEST_INVALID : f.code));
       }
       if (!checked) throw new Fail(C.REQUEST_INVALID);
       let entry;
@@ -375,14 +396,17 @@ export function createPresentations(ctx: WalletContext) {
    * could not check a DID-path credential now and kept the session open. The request is pinned to
    * what was sent after that answer and after any other failure once the POST started (any status
    * but 200, NETWORK_ERROR: the verifier may have it), in this wallet instance, for every object
-   * `resolve` returns for it (same client_id and request_uri) for PIN_MS: a retry re-signs a fresh
+   * `resolve` returns for it (same client_id and request_uri) for PIN_MS: a retry sends the same
+   * response again (Pin.jwe) or, when the verifier changed the request's parameters, a fresh
    * presentation of the same credential and claims; any other choice is REQUEST_INVALID, forgets
-   * that object and sends nothing. At most MAX_PRESENTATION_SENDS sends per request in all, one at a time.
+   * that object and sends nothing. At most MAX_PRESENTATION_SENDS sends per request in all, one at a
+   * time. After such a failure the object itself stays usable for that retry (SubmitResult). A
+   * failure that certainly never left the phone (`notSent`) pins and counts nothing.
    */
   async function submit(
     resolved: ResolvedPresentation,
     choice: { credentialId: string; claimSetIndex: number; allowUntrusted?: boolean },
-  ): Promise<{ ok: true } | (WalletFailure & { delivered?: true })> {
+  ): Promise<SubmitResult> {
     const s = requests.get(resolved);
     if (!s) {
       sending.delete(resolved); // touched while in flight: not kept for a retry
@@ -395,15 +419,81 @@ export function createPresentations(ctx: WalletContext) {
     }
     if (!s.trusted && choice.allowUntrusted !== true) return fail(C.VERIFIER_NOT_TRUSTED);
     if (ctx.clock.now().getTime() >= s.expiresAt) return fail(C.REQUEST_EXPIRED);
+    // A response the verifier may hold already is sent again as it was, not signed anew (LG-16); the
+    // pin admitted this choice above, so that response carries exactly these claims of this credential.
+    const earlier = livePin(s.key);
+    const again = earlier?.jweFor === responseFor(s) ? earlier.jwe : null;
     let row;
-    let compact: string;
+    let compact = '';
     try {
       row = await ctx.vault.getMeta(choice.credentialId);
       if (row === null) return fail(C.CREDENTIAL_NOT_FOUND);
-      compact = await ctx.vault.open(row.id);
+      if (again === null) compact = await ctx.vault.open(row.id);
     } catch (e) {
       return fail(vaultFailureCode(e));
     }
+    const jwe = again ?? (await signedResponse(s, choice, row, compact));
+    if (typeof jwe !== 'string') return jwe;
+    if (!requests.delete(resolved)) return fail(C.REQUEST_INVALID); // a concurrent submit got here first
+    // Another object of the same request is being sent, or was delivered while this one was signed.
+    if (inFlight.has(s.key) || pinRefuses(s, choice)) return fail(C.REQUEST_INVALID);
+    const pin = livePin(s.key);
+    if (pin) {
+      pin.sends++; // counted whatever the answer: the verifier may have it
+      // The latest response sent is the one a resend repeats (LG-16).
+      pin.jwe = jwe;
+      pin.jweFor = responseFor(s);
+    }
+    inFlight.add(s.key);
+    sending.set(resolved, s);
+    /** Kept for a resend of the same response, when nothing touched the object meanwhile and sends are left. */
+    const keepFor = (held: Pin | null) => {
+      if (held && held.sends < MAX_PRESENTATION_SENDS && sending.get(resolved) === s) requests.set(resolved, s);
+    };
+    try {
+      const r = await depsFor(s.origin).fetch(s.responseUri, {
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `response=${encodeURIComponent(jwe)}`, maxBytes: 16_384,
+      });
+      if (r.status === 200) return { ok: true };
+      // Any other answer: the verifier has the presentation, whatever it says. The request is pinned
+      // to what it received (even when the object is not kept), so a reopened QR cannot ask for more.
+      const held = pin ?? newPin(s, choice, jwe);
+      // A refusal (4xx) would be repeated for the same bytes: a later send signs anew (same claims).
+      if (r.status < 500 && held) held.jweFor = '';
+      const error = oauthErrorOf(await r.text());
+      // Another response made the session final first (sdk-server ALREADY_ANSWERED): ours was not used.
+      if (error === 'already_answered') return fail(C.REQUEST_ANSWERED);
+      // The verifier could not look the issuer up now (sdk-server ISSUER_REGISTRY_UNAVAILABLE): it
+      // checked nothing and kept the session open. Only a DID-path credential in a wallet with the
+      // DID path can be "not checked because of CertNet"; for anything else this answer is the
+      // verifier's error like any other 503. A server error may come after the response was accepted
+      // (or before it was read): the same response may be sent again; a 4xx refusal would be repeated.
+      if (r.status >= 500) keepFor(held);
+      if (r.status === 503 && error === 'issuer_registry_unavailable' && ctx.dpki && trustPathOf(row).trustPath === 'did' && requests.get(resolved) === s) {
+        return { ok: false, code: C.DID_RESOLUTION_UNAVAILABLE, delivered: true };
+      }
+      return fail(C.VERIFIER_ERROR);
+    } catch (e) {
+      // Certainly not sent (LG-07): not delivered, so neither pinned nor counted; the object stays usable.
+      if (e instanceof WalletFetchError && e.notSent) {
+        if (pin) pin.sends--;
+        if (sending.get(resolved) === s) requests.set(resolved, s);
+        return { ok: false, code: C.NETWORK_ERROR, notSent: true };
+      }
+      // Refused before the request left (URL_NOT_ALLOWED) or not: a dropped connection or a timeout
+      // may come after the verifier read the body, so it is pinned like an answer.
+      const held = pin ?? (e instanceof WalletFetchError && e.code === 'URL_NOT_ALLOWED' ? null : newPin(s, choice, jwe));
+      if (!(e instanceof WalletFetchError && e.code === 'URL_NOT_ALLOWED')) keepFor(held);
+      const code: ErrorCode = e instanceof WalletFetchError && e.code !== 'ISSUER_ERROR' ? e.code : C.VERIFIER_ERROR;
+      return fail(code as WalletErrorCode);
+    } finally {
+      sending.delete(resolved);
+      inFlight.delete(s.key);
+    }
+  }
+
+  /** The presentation of `choice` signed now and encrypted to the request's key, or the failure that stopped it (nothing sent). */
+  async function signedResponse(s: RequestState, choice: { credentialId: string; claimSetIndex: number }, row: { key_id: string }, compact: string): Promise<string | WalletFailure> {
     // The platform asks for biometrics when the key is read (software store) or used (hardware store,
     // ADR-0009 point 4): both rejections are kept to report their code.
     let keyError: unknown;
@@ -418,55 +508,42 @@ export function createPresentations(ctx: WalletContext) {
       return fail(keyFailureCode(keyError ?? e));
     }
     const payload = { vp_token: { [s.queryId]: [presentation] }, ...(s.state !== undefined ? { state: s.state } : {}) };
+    return encrypted(s, payload);
+  }
+
+  /** `payload` as a compact JWE to the request's session key. */
+  function encrypted(s: RequestState, payload: Record<string, unknown>): string {
     const header = s.encryptionJwk.kid !== undefined ? { kid: s.encryptionJwk.kid } : {};
-    const jwe = encryptJwe({ recipientPublicJwk: s.encryptionJwk, enc: s.enc, plaintext: utf8Encode(JSON.stringify(payload)), random: ctx.random, header });
-    if (!requests.delete(resolved)) return fail(C.REQUEST_INVALID); // a concurrent submit got here first
-    // Another object of the same request is being sent, or was delivered while this one was signed.
-    if (inFlight.has(s.key) || pinRefuses(s, choice)) return fail(C.REQUEST_INVALID);
-    const pin = livePin(s.key);
-    if (pin) pin.sends++; // counted whatever the answer: the verifier may have it
-    inFlight.add(s.key);
-    sending.set(resolved, s);
-    try {
-      const r = await depsFor(s.origin).fetch(s.responseUri, {
-        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `response=${encodeURIComponent(jwe)}`, maxBytes: 16_384,
-      });
-      if (r.status === 200) return { ok: true };
-      // Any other answer: the verifier has the presentation, whatever it says. The request is pinned
-      // to what it received (even when the object is not kept), so a reopened QR cannot ask for more.
-      const held = pin ?? newPin(s, choice);
-      // The verifier could not look the issuer up now (sdk-server ISSUER_REGISTRY_UNAVAILABLE): it
-      // checked nothing and kept the session open. Only a DID-path credential in a wallet with the
-      // DID path can be "not checked because of CertNet"; for anything else this answer is the
-      // verifier's error like any other 503. The object is kept only when nothing touched it meanwhile.
-      if (r.status === 503 && oauthErrorOf(await r.text()) === 'issuer_registry_unavailable' && ctx.dpki && trustPathOf(row).trustPath === 'did') {
-        if (held && held.sends < MAX_PRESENTATION_SENDS && sending.get(resolved) === s) {
-          requests.set(resolved, s);
-          return { ok: false, code: C.DID_RESOLUTION_UNAVAILABLE, delivered: true };
-        }
-      }
-      return fail(C.VERIFIER_ERROR);
-    } catch (e) {
-      // Refused before the request left (URL_NOT_ALLOWED) or not: a dropped connection or a timeout
-      // may come after the verifier read the body, so it is pinned like an answer.
-      if (!pin && !(e instanceof WalletFetchError && e.code === 'URL_NOT_ALLOWED')) newPin(s, choice);
-      const code: ErrorCode = e instanceof WalletFetchError && e.code !== 'ISSUER_ERROR' ? e.code : C.VERIFIER_ERROR;
-      return fail(code as WalletErrorCode);
-    } finally {
-      sending.delete(resolved);
-      inFlight.delete(s.key);
-    }
+    return encryptJwe({ recipientPublicJwk: s.encryptionJwk, enc: s.enc, plaintext: utf8Encode(JSON.stringify(payload)), random: ctx.random, header });
   }
 
   /**
    * Forgets the request; REQUEST_INVALID when it was already answered or declined, or is being sent
-   * (it is then not kept for a retry, whatever the verifier answers). No network call: an OpenID4VP
-   * error response is optional and not sent.
+   * (it is then not kept for a retry, whatever the verifier answers). Then tells the verifier (LG-14):
+   * the OpenID4VP error response `access_denied` with the request's `state`, encrypted to its session
+   * key like a response, POSTed once to response_uri, only when the verifier is trusted, the request
+   * has not expired and nothing was delivered for it (no pin: the verifier may hold a presentation,
+   * and "declined" would then be wrong). Best effort: `notified` is whether the verifier answered 200.
    */
-  function decline(resolved: ResolvedPresentation): { ok: true } | WalletFailure {
-    if (requests.delete(resolved)) return { ok: true };
-    sending.delete(resolved);
-    return fail(C.REQUEST_INVALID);
+  async function decline(resolved: ResolvedPresentation): Promise<{ ok: true; notified: boolean } | WalletFailure> {
+    const s = requests.get(resolved);
+    if (!s || !requests.delete(resolved)) {
+      sending.delete(resolved);
+      return fail(C.REQUEST_INVALID);
+    }
+    if (!s.trusted || livePin(s.key) || inFlight.has(s.key) || ctx.clock.now().getTime() >= s.expiresAt) return { ok: true, notified: false };
+    const jwe = encrypted(s, { error: 'access_denied', ...(s.state !== undefined ? { state: s.state } : {}) });
+    inFlight.add(s.key);
+    try {
+      const r = await depsFor(s.origin).fetch(s.responseUri, {
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `response=${encodeURIComponent(jwe)}`, maxBytes: 16_384,
+      });
+      return { ok: true, notified: r.status === 200 };
+    } catch {
+      return { ok: true, notified: false };
+    } finally {
+      inFlight.delete(s.key);
+    }
   }
 
   return { resolve, submit, decline };

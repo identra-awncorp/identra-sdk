@@ -37,8 +37,10 @@ export interface ResolvedOffer {
   /** The origin every request of this offer went to; the only fact about the issuer verified at this point. */
   issuerOrigin: string;
   /**
-   * The DID the issuer's metadata declares (`identra_issuer_did`, ADR-0020): NOT verified yet (no
-   * gateway request is made at resolve); accept checks that the credential is signed by it. Null:
+   * The DID the issuer's metadata declares (`identra_issuer_did`, ADR-0020): resolve has asked the
+   * CertNet trust registry that it is recognised for this type (LG-02; ISSUER_NOT_TRUSTED or
+   * TRUST_LIST_UNAVAILABLE otherwise), but that it signs is not verified yet; accept checks that the
+   * credential is signed by it. Null:
    * an X.509 issuer. With a DID, show the DID rather than the self-declared `issuerDisplay` name.
    */
   issuerDid: string | null;
@@ -91,6 +93,8 @@ const TOKEN_MARGIN_MS = 5_000;
 interface Received { compact: string; keyId: string; vct: string; issuerDid: string | null; issuerName: string | null; issuerDisplayName: string | null; listsDown: boolean }
 /** A credential the issuer sent, not verified yet, with the wallet key it is bound to. */
 interface Unverified { compact: string; keyId: string; publicJwk: EcPublicJwk }
+/** A credential request that got no answer: sent again as it was, same key and proof (LG-02). */
+interface Unanswered { keyId: string; publicJwk: EcPublicJwk; proof: string }
 
 interface OfferState {
   issuerUri: string;
@@ -113,6 +117,8 @@ interface OfferState {
   received: Received | null;
   /** A received credential whose issuer DID could not be resolved; its wallet key is kept for it. */
   unverified: Unverified | null;
+  /** A credential request without an answer, while the token lives; its wallet key is kept for it. */
+  unanswered: Unanswered | null;
   /** Calls of accept on one offer run one after the other. */
   queue: Promise<unknown>;
 }
@@ -262,13 +268,31 @@ export function createIssuance(ctx: WalletContext) {
     random: ctx.random,
   });
 
-  /** After invalid_grant: the offer still served means the PIN was wrong; gone means expired, used or destroyed. */
+  /** After invalid_grant: the offer still served means the PIN was wrong; gone means locked by wrong PINs, or expired, used or cancelled. */
   async function wrongPinOrExpired(state: OfferState, fetch: HttpFetch): Promise<AttemptFailure> {
     try {
       const r = await fetch(state.offerUri, { method: 'GET', maxBytes: 65_536 });
-      return r.status === 200 ? { ok: false, code: C.TX_CODE_WRONG, retryable: true } : { ok: false, code: C.OFFER_EXPIRED, retryable: false };
+      return r.status === 200 ? { ok: false, code: C.TX_CODE_WRONG, retryable: true } : { ok: false, code: goneCode(r.status, await r.text().catch(() => '')), retryable: false };
     } catch (e) {
       return { ...failure(e), retryable: true };
+    }
+  }
+
+  /** Why a 404 offer is gone: OFFER_LOCKED when the issuer says `offer_locked` (LG-13), else OFFER_EXPIRED. */
+  const goneCode = (status: number, body: string): typeof C.OFFER_LOCKED | typeof C.OFFER_EXPIRED => {
+    try {
+      return status === 404 && (JSON.parse(body) as { error?: unknown } | null)?.error === 'offer_locked' ? C.OFFER_LOCKED : C.OFFER_EXPIRED;
+    } catch {
+      return C.OFFER_EXPIRED;
+    }
+  };
+  /** resolve's 404: asks the offer URI once more for its error body (the library does not hand it over). */
+  async function goneOffer(offerUri: string, fetch: HttpFetch): Promise<typeof C.OFFER_LOCKED | typeof C.OFFER_EXPIRED> {
+    try {
+      const r = await fetch(offerUri, { method: 'GET', maxBytes: 65_536 });
+      return goneCode(r.status, await r.text());
+    } catch {
+      return C.OFFER_EXPIRED;
     }
   }
 
@@ -312,8 +336,10 @@ export function createIssuance(ctx: WalletContext) {
     await state.queue.catch(() => {});
     if (state.received) await ctx.keyStore.delete(state.received.keyId).catch(() => {});
     if (state.unverified) await ctx.keyStore.delete(state.unverified.keyId).catch(() => {});
+    if (state.unanswered) await ctx.keyStore.delete(state.unanswered.keyId).catch(() => {});
     state.received = null;
     state.unverified = null;
+    state.unanswered = null;
     state.token = null;
   }
 
@@ -328,18 +354,29 @@ export function createIssuance(ctx: WalletContext) {
         offer = await resolveOffer(qrText, deps);
       } catch (e) {
         const f = failureOf(e);
-        throw new Fail(f.httpStatus === 404 ? C.OFFER_EXPIRED : f.code);
+        throw new Fail(f.httpStatus === 404 ? await goneOffer(offerUri, deps.fetch) : f.code);
       }
       sameOrigin(offer['credential_issuer'], origin);
       const session = await library(() => resolveMetadata(offer, deps));
       const { configurationId, vct, display, issuerDid } = checkMetadata(session, origin, ctx.supportedVcts);
       // A DID issuer's credential could never be accepted without the DID path: refused before the PIN is spent.
       if (issuerDid !== null && (!ctx.dpki || (ctx.didNetwork !== null && !isCertNetDid(issuerDid, ctx.didNetwork)))) throw new Fail(C.TRUST_PATH_UNSUPPORTED);
+      // LG-02: CertNet is asked whether the declared DID is recognised for this type before the PIN
+      // can be spent, so that an issuer the wallet would refuse after issuing costs no code.
+      if (issuerDid !== null) {
+        let trust;
+        try {
+          trust = await ctx.dpki!.trustRegistry.lookupIssuer(issuerDid, vct, ctx.clock.now());
+        } catch {
+          throw new Fail(C.TRUST_LIST_UNAVAILABLE); // no usable answer: nothing spent, try again later
+        }
+        if (!trust.trusted) throw new Fail(C.ISSUER_NOT_TRUSTED);
+      }
       const grant = (offer['grants'] as Record<string, Record<string, unknown>>)[PRE_AUTHORIZED_GRANT]!;
       const tx = grant['tx_code'];
       const state: OfferState = {
         issuerUri: offer['credential_issuer'] as string, issuerDid, offerUri, origin, session, configurationId, vct, codeUsed: false, txCodeRequired: isObject(tx),
-        token: null, nonce: null, received: null, unverified: null, queue: Promise.resolve(),
+        token: null, nonce: null, received: null, unverified: null, unanswered: null, queue: Promise.resolve(),
       };
       const resolved: ResolvedOffer = {
         issuerUri: offer['credential_issuer'] as string,
@@ -369,7 +406,9 @@ export function createIssuance(ctx: WalletContext) {
    * Token (PIN) -> c_nonce -> new wallet key -> proof -> credential request -> verify -> store.
    * Resumable: after the PIN was accepted, the access token (and an unused c_nonce) stay in the
    * offer's memory, so a later accept on the SAME resolved offer continues from the c_nonce with a
-   * new key attempt and ignores `txCode`. Before that (`offer.codeRedeemed` false) an offer with a
+   * new key attempt and ignores `txCode`; a credential request that got no answer is sent
+   * again unchanged, with its key and proof, while the token lives (LG-02: the issuer answers it with
+   * the credential it already issued, if it did). Before that (`offer.codeRedeemed` false) an offer with a
    * PIN needs `txCode`: without one it is TX_CODE_REQUIRED and nothing is sent. The token is
    * dropped once the issuer answered a credential request (success or a definitive error) and when
    * it expires; it is never stored or logged.
@@ -388,6 +427,10 @@ export function createIssuance(ctx: WalletContext) {
     const deps = depsFor(state.origin);
     if (!tokenUsable(state)) {
       state.token = null;
+      if (state.unanswered) {
+        await ctx.keyStore.delete(state.unanswered.keyId).catch(() => {});
+        state.unanswered = null;
+      }
       if (state.codeUsed) return { ok: false, code: C.OFFER_EXPIRED, retryable: false };
       // An empty PIN would cost one of the issuer's five attempts: refused here, nothing is sent.
       if (state.txCodeRequired && !txCode) return { ok: false, code: C.TX_CODE_REQUIRED, retryable: true };
@@ -402,36 +445,52 @@ export function createIssuance(ctx: WalletContext) {
       }
     }
     const accessToken = state.token!.value;
-    try {
-      state.nonce ??= await library(() => requestNonce(state.session, deps));
-    } catch (e) {
-      return fails(e, tokenUsable(state));
+    // A request that got no answer is sent again exactly (same key, same proof and c_nonce): the
+    // issuer answers it with the credential it may already have issued (LG-02), never a second one.
+    const again = state.unanswered;
+    state.unanswered = null;
+    if (!again) {
+      try {
+        state.nonce ??= await library(() => requestNonce(state.session, deps));
+      } catch (e) {
+        return fails(e, tokenUsable(state));
+      }
     }
     // One new key per credential (ADR-0009 point 2), created only once the PIN was accepted.
     let keyId: string;
     let publicJwk: EcPublicJwk;
     try {
-      ({ keyId, publicJwk } = await keyStoreCall(() => ctx.keyStore.create()));
+      ({ keyId, publicJwk } = again ?? (await keyStoreCall(() => ctx.keyStore.create())));
     } catch (e) {
       return fails(e, tokenUsable(state));
     }
     let responseSecret: Uint8Array | undefined;
-    // Once the credential is received, receive() owns the key (and deletes it on a failure).
+    // Once the credential is received, receive() owns the key (and deletes it on a failure); kept
+    // with an unanswered request, the key belongs to state.unanswered.
     let keyHandedOver = false;
     try {
       responseSecret = generateSecretKey(ctx.random);
-      const signer = await keyStoreCall(() => ctx.keyStore.signer(keyId));
-      const proof = await library(() => createProof(state.session, { configurationId: state.configurationId, nonce: state.nonce!, signer, now: ctx.clock.now() }, deps));
+      let proof = again?.proof;
+      if (proof === undefined) {
+        const signer = await keyStoreCall(() => ctx.keyStore.signer(keyId));
+        proof = await library(() => createProof(state.session, { configurationId: state.configurationId, nonce: state.nonce!, signer, now: ctx.clock.now() }, deps));
+      }
+      const sent = proof;
       const responseKey = { secretKey: responseSecret, publicJwk: uncompressedPointToJwk(P256.getPublicKey(responseSecret, false)) };
       state.nonce = null; // spent once it leaves in a proof
       let credentials: unknown;
       try {
-        credentials = await requestCredential(state.session, { configurationId: state.configurationId, accessToken, proof, responseKey }, deps);
+        credentials = await requestCredential(state.session, { configurationId: state.configurationId, accessToken, proof: sent, responseKey }, deps);
         state.token = null;
       } catch (e) {
-        // No answer at all, or 503 (the issuer did not spend the token): the same token may be tried
-        // again. Any other answer from the issuer is definitive.
+        // No answer at all, or 503 (the issuer did not spend the token): the token may be used again
+        // while it lives. Any other answer from the issuer is definitive. Without an answer the issuer
+        // may have issued: the same request is sent again unchanged; after a 503 a new one is made.
         if (!retryLater(failureOf(e))) state.token = null;
+        else if (failureOf(e).code === 'NETWORK_ERROR' && tokenUsable(state)) {
+          state.unanswered = { keyId, publicJwk, proof: sent };
+          keyHandedOver = true;
+        }
         throw new Fail(failureOf(e).code);
       }
       if (!Array.isArray(credentials) || credentials.length !== 1 || !isObject(credentials[0]) || typeof credentials[0]['credential'] !== 'string') throw new Fail(C.ISSUER_ERROR);

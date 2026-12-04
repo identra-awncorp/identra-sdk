@@ -183,7 +183,7 @@ describe('responses the verifier refuses (400, nothing stored)', () => {
     const form = `response=${await encryptFor(p, { vp_token: { credential: [vp] }, state: p.state })}`;
     assert.equal(await post(session.requestId, form), 200);
     const result = (await verifier.session(session.id))!.result;
-    assert.equal(await post(session.requestId, form), 400);
+    assert.equal(await post(session.requestId, form), 200, 'the accepted response again: 200 again (LG-16), nothing re-evaluated');
     const other = (await newSession(verifier));
     const po = await requestPayloadOf(other.requestId);
     const vpo = await presentationOf(w, credentialId, verifier.clientId, po.nonce, world.clock.now());

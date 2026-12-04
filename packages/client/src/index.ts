@@ -6,7 +6,11 @@ import { sanitizeIssuerDisplayName, UNSAFE_DISPLAY_TEXT } from '@identra/sdk-cor
 
 export type { Check, CheckId, ErrorCode };
 
-export type SessionStatus = 'pending' | 'request_retrieved' | 'verified' | 'failed' | 'expired';
+/**
+ * `declined`: a phone that scanned the QR answered "do not share" (OpenID4VP `access_denied`); anyone
+ * holding the QR can send that, so it says nothing about a credential. Final, without a result.
+ */
+export type SessionStatus = 'pending' | 'request_retrieved' | 'verified' | 'failed' | 'declined' | 'expired';
 /** Every claim value is a string (section 6). */
 export type ClaimValue = string;
 export interface SessionIssuer { maToChuc: string; ten: string }
@@ -130,6 +134,12 @@ export interface VerifierClient {
   createSession(input: { verifier: string; scenario: string }, options?: { signal?: AbortSignal }): Promise<CreatedSession>;
   getSession(id: string, options?: { signal?: AbortSignal }): Promise<VerificationSession>;
   watchSession(id: string, options?: WatchSessionOptions): Promise<VerificationSession>;
+  /**
+   * Ends a session that is not final (the page closed its dialog or made a new code): its QR stops
+   * working and its place under the per-client limit is freed (vc-api.md section 6). Resolves also
+   * when the session was already final, expired or unknown (the server answers the same).
+   */
+  cancelSession(id: string, options?: { signal?: AbortSignal }): Promise<void>;
 }
 
 export interface VerifierClientOptions {
@@ -147,7 +157,7 @@ export interface VerifierClientOptions {
 export const DEFAULT_API_ORIGIN = 'https://api-identra.awncorp.vn';
 export const MAX_QR_LENGTH = 2048;
 
-const STATUSES: readonly string[] = ['pending', 'request_retrieved', 'verified', 'failed', 'expired'];
+const STATUSES: readonly string[] = ['pending', 'request_retrieved', 'verified', 'failed', 'declined', 'expired'];
 const CHECK_CODE = /^[A-Z0-9_]{1,64}$/;
 const CHECK_ID = /^[a-z_]{1,64}$/;
 const CLAIM_KEY = /^[A-Za-z0-9_]{1,64}$/;
@@ -159,7 +169,7 @@ const CERTNET_DID = /^did:certnet:(local|testnet|mainnet):[A-Za-z0-9_-]+$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export function isTerminalStatus(s: SessionStatus): boolean {
-  return s === 'verified' || s === 'failed' || s === 'expired';
+  return s === 'verified' || s === 'failed' || s === 'declined' || s === 'expired';
 }
 
 /** Milliseconds to add to the local clock to read the server's (`serverTime` − local time at receipt). */
@@ -357,7 +367,7 @@ export function createVerifierClient(options: VerifierClientOptions): VerifierCl
   const requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
 
   async function request(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'DELETE',
     path: string,
     body: unknown,
     signal: AbortSignal | undefined,
@@ -414,6 +424,10 @@ export function createVerifierClient(options: VerifierClientOptions): VerifierCl
     },
 
     getSession,
+
+    async cancelSession(id, opts) {
+      await request('DELETE', sessionPath(id), undefined, opts?.signal);
+    },
 
     async watchSession(id, opts = {}) {
       const { intervalMs = 1000, maxBackoffMs = 8000, signal, onUpdate, onError, onRecover } = opts;

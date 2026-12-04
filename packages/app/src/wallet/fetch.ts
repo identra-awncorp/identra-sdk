@@ -6,14 +6,52 @@ import { utf8Encode, type HttpFetch } from '@identra/sdk-core';
 
 export type WalletFetchErrorCode = 'NETWORK_ERROR' | 'URL_NOT_ALLOWED' | 'ISSUER_ERROR';
 
-/** Carries a code only; never the URL's query, a body or a header value. */
+/**
+ * Carries a code only; never the URL's query, a body or a header value. `notSent` (NETWORK_ERROR
+ * only): the request certainly never left the device (notSentFailure), so nothing can have arrived.
+ */
 export class WalletFetchError extends Error {
   readonly code: WalletFetchErrorCode;
-  constructor(code: WalletFetchErrorCode, message: string) {
+  readonly notSent: boolean;
+  constructor(code: WalletFetchErrorCode, message: string, notSent = false) {
     super(message);
     this.name = 'WalletFetchError';
     this.code = code;
+    this.notSent = notSent;
   }
+}
+
+/**
+ * What the app's fetch throws when it knows that nothing was sent: the platform reports the device
+ * offline before the request is made, or the like. Throw it only when that is CERTAIN: a request
+ * that may have reached the server must fail with any other error (LG-07; the M1 rule of ADR-0020
+ * pins a presentation whenever it may have arrived).
+ */
+export class NotSentError extends Error {
+  constructor(message = 'not sent: the device is offline') {
+    super(message);
+    this.name = 'NotSentError';
+  }
+}
+
+/** Node's codes for failures before a connection exists: name resolution, or the connection refused. */
+const NOT_CONNECTED = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED']);
+
+/**
+ * True only for a failure that certainly happened before any byte of the request was sent: a
+ * NotSentError, or (Node's fetch) a cause chain ending in ENOTFOUND, EAI_AGAIN or ECONNREFUSED, for
+ * an AggregateError every one of its errors. A browser or React Native "network request failed"
+ * says nothing either way and is not one: it stays "may have been sent".
+ */
+export function notSentFailure(e: unknown): boolean {
+  for (let x: unknown = e, depth = 0; typeof x === 'object' && x !== null && depth < 4; depth++) {
+    if (x instanceof NotSentError) return true;
+    const { code, errors, cause } = x as { code?: unknown; errors?: unknown; cause?: unknown };
+    if (typeof code === 'string' && NOT_CONNECTED.has(code)) return true;
+    if (Array.isArray(errors)) return errors.length > 0 && errors.every((err) => notSentFailure(err));
+    x = cause;
+  }
+  return false;
 }
 
 export const PROTOCOL_TIMEOUT_MS = 10_000;
@@ -63,7 +101,7 @@ export function guardFetch(inner: HttpFetch, o: { allow(url: string, origin: str
     try {
       const response = await Promise.race([
         inner(url, { ...init, timeoutMs, maxBytes }).catch((e: unknown) => {
-          throw e instanceof WalletFetchError ? e : new WalletFetchError('NETWORK_ERROR', `${origin} is unreachable`);
+          throw e instanceof WalletFetchError ? e : new WalletFetchError('NETWORK_ERROR', `${origin} is unreachable`, notSentFailure(e));
         }),
         timeout,
       ]);

@@ -8,7 +8,7 @@ import {
 import type { JWK } from 'jose';
 import { jsonResponse, oauthError, type HttpRequest, type HttpResponse } from '../issuance/http.js';
 import type { ProtocolStateStore } from '../state-store.js';
-import { CREDENTIAL_QUERY_ID, dcqlQueryOf, generateSessionKey, parseResponse, RESPONSE_ENC_VALUES, satisfiedClaimSet, type Scenario } from './library.js';
+import { CREDENTIAL_QUERY_ID, dcqlQueryOf, generateSessionKey, isDeclined, parseResponse, RESPONSE_ENC_VALUES, satisfiedClaimSet, type Scenario } from './library.js';
 
 export const SESSION_SECONDS = 300;
 export const SESSION_KEEP_SECONDS = 1800;
@@ -18,10 +18,17 @@ export const MAX_RESPONSE_ATTEMPTS = 10;
 export const TRUST_RECHECK_SECONDS = 3600;
 /** OAuth `error` of the 503 answering a response refused only because the issuer's DID could not be resolved now (DID_RESOLUTION_UNAVAILABLE). */
 export const ISSUER_REGISTRY_UNAVAILABLE = 'issuer_registry_unavailable';
+/** OAuth `error` of the 400 answering a response to a request another response already answered (a different body than the one accepted). */
+export const ALREADY_ANSWERED = 'already_answered';
 const ID = /^[A-Za-z0-9_-]{22}$/;
 const MAX_RESPONSE_BYTES = 65536;
 
-export type SessionStatus = 'pending' | 'request_retrieved' | 'verified' | 'failed' | 'expired';
+/**
+ * `declined`: a wallet that fetched the request answered it with the OpenID4VP error response
+ * `access_denied` (anyone holding the QR can send it, so it says nothing about any credential).
+ * `expired` also covers a session the page cancelled (cancelSession).
+ */
+export type SessionStatus = 'pending' | 'request_retrieved' | 'verified' | 'failed' | 'declined' | 'expired';
 
 export interface SessionResult {
   ok: boolean;
@@ -103,9 +110,16 @@ export interface PresentationVerifier {
   handleResponse(requestId: string, request: HttpRequest): Promise<HandledResponse | null>;
   /** Null when unknown or deleted (30 minutes after creation or verification). */
   session(id: string): Promise<SessionResource | null>;
+  /**
+   * Ends a session that is not final yet: its request is no longer served or answerable and it reads
+   * `expired`. False when it is unknown, already final or already ended (nothing changes then).
+   */
+  cancelSession(id: string): Promise<boolean>;
 }
 
 interface SessionRecord { requestId: string; createdAt: number; expiresAt: number }
+/** The response that made a session final: its SHA-256, so that the same body sent again is answered as before (and only it). */
+interface AcceptedRecord { sessionId: string; digest: string }
 interface RequestRecord { id: string; scenario: string; jwt: string; payload: Record<string, unknown>; expiresAt: number }
 
 /** The one presentation of a vp_token of exactly `{ "credential": ["<presentation>"] }`, or null. */
@@ -160,6 +174,20 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     return v === null ? null : (JSON.parse(v) as T);
   };
   const invalid = () => oauthError(400, 'invalid_request', 'the response is not acceptable');
+  const digestOf = async (response: string) => base64UrlEncode(await verification.hasher.sha256(utf8Encode(response)));
+  /**
+   * A response to a request that another response already made final (LG-16, LG-17): the very body
+   * that was accepted gets the same 200 again (a wallet whose answer was lost resends the same JWE);
+   * any other body 400 ALREADY_ANSWERED. Null when no response finalised this request (unknown,
+   * expired, cancelled, or ended by TOO_MANY_ATTEMPTS): the caller's 400 invalid_request. Counts nothing.
+   */
+  async function answeredBefore(requestId: string, req: HttpRequest): Promise<HandledResponse | null> {
+    const accepted = ID.test(requestId) ? await read<AcceptedRecord>(key('accepted', requestId)) : null;
+    if (!accepted) return null;
+    const response = req.body.length <= MAX_RESPONSE_BYTES ? new URLSearchParams(req.body).get('response') : null;
+    if (response !== null && (await digestOf(response)) === accepted.digest) return { response: jsonResponse(200, {}), outcome: { sessionId: accepted.sessionId, final: false } };
+    return { response: oauthError(400, ALREADY_ANSWERED, 'this request was already answered'), outcome: { sessionId: accepted.sessionId, final: false } };
+  }
   /** The issuer's key could not be looked up (DID_RESOLUTION_UNAVAILABLE): nothing was checked, the same request may be answered again. */
   const issuerRegistryUnavailable = (): HttpResponse => {
     const r = oauthError(503, ISSUER_REGISTRY_UNAVAILABLE, 'the verifier could not reach its issuer registry; try again shortly');
@@ -204,10 +232,11 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
    * can still complete. Then the session key and the request record are deleted. False when another
    * response finalised it first.
    */
-  async function finalise(requestId: string, request: RequestRecord, result: SessionResult): Promise<boolean> {
+  async function finalise(requestId: string, request: RequestRecord, result: SessionResult | 'declined', response?: string): Promise<boolean> {
     if ((await store.take(key('open', requestId))) === null) return false;
     try {
-      await store.put(key('result', request.id), JSON.stringify(result), SESSION_KEEP_SECONDS);
+      if (result === 'declined') await store.put(key('declined', request.id), '1', SESSION_KEEP_SECONDS);
+      else await store.put(key('result', request.id), JSON.stringify(result), SESSION_KEEP_SECONDS);
     } catch (e) {
       const left = Math.ceil((request.expiresAt - clock.now().getTime()) / 1000);
       if (left > 0) await store.put(key('open', requestId), '1', left).catch(() => {});
@@ -216,6 +245,10 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     // The result is written: a failing cleanup must not turn it into an error for the wallet. The
     // records it would have removed expire by their TTL (the session 30 minutes after creation).
     try {
+      // The body that finalised it: sent again (its answer was lost), it gets the same 200 (answeredBefore).
+      if (response !== undefined) {
+        await store.put(key('accepted', requestId), JSON.stringify({ sessionId: request.id, digest: await digestOf(response) } satisfies AcceptedRecord), SESSION_KEEP_SECONDS);
+      }
       const session = await read<SessionRecord>(key('session', request.id));
       if (session) await store.put(key('session', request.id), JSON.stringify(session), SESSION_KEEP_SECONDS);
       await store.take(key('key', requestId));
@@ -298,7 +331,7 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     async handleResponse(requestId, req) {
       const now = clock.now();
       const request = ID.test(requestId) ? await read<RequestRecord>(key('request', requestId)) : null;
-      if (!request || request.expiresAt <= now.getTime() || (await store.get(key('open', requestId))) === null) return null;
+      if (!request || request.expiresAt <= now.getTime() || (await store.get(key('open', requestId))) === null) return answeredBefore(requestId, req);
       // From here every refusal counts against the request (refused): a flood ends the session.
       if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/x-www-form-urlencoded') || req.body.length > MAX_RESPONSE_BYTES) return refused(requestId, request, now, 'MALFORMED');
       const params = new URLSearchParams(req.body);
@@ -309,13 +342,19 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
       const privateJwk = await read<JWK>(key('key', requestId));
       if (!privateJwk) return null;
       const presentation = onlyPresentation(await parseResponse({ form: { response }, requestPayload: request.payload, privateJwk, hasher: verification.hasher }));
-      if (presentation === null) return refused(requestId, request, now, 'MALFORMED');
+      if (presentation === null) {
+        // The OpenID4VP error response access_denied, encrypted to this session's key with this
+        // request's `state`: only someone who fetched the request object can send it (LG-14).
+        if (!(await isDeclined({ response, requestPayload: request.payload, privateJwk }))) return refused(requestId, request, now, 'MALFORMED');
+        if (!(await finalise(requestId, request, 'declined', response))) return (await answeredBefore(requestId, req)) ?? { response: invalid(), outcome: { sessionId: request.id, final: false } };
+        return { response: jsonResponse(200, {}), outcome: { sessionId: request.id, final: true, ok: false, code: 'ACCESS_DENIED' } };
+      }
       // The request object is public: only a response proving possession of the presented
       // credential's key for this nonce and audience may finalise the session.
       const result = await evaluate(presentation, request, now);
       if ('refused' in result) return refused(requestId, request, now, result.refused);
       // Exactly once: of concurrent responses only the one that takes the open marker is stored.
-      if (!(await finalise(requestId, request, result))) return { response: invalid(), outcome: { sessionId: request.id, final: false } };
+      if (!(await finalise(requestId, request, result, response))) return (await answeredBefore(requestId, req)) ?? { response: invalid(), outcome: { sessionId: request.id, final: false } };
       const code = result.checks.find((c) => !c.ok)?.code ?? undefined;
       return { response: jsonResponse(200, {}), outcome: { sessionId: request.id, final: true, ok: result.ok, ...(code ? { code } : {}) } };
     },
@@ -327,8 +366,20 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
       const result = await read<SessionResult>(key('result', id));
       const status: SessionStatus = result
         ? result.ok ? 'verified' : 'failed'
-        : s.expiresAt <= now.getTime() ? 'expired' : (await store.get(key('retrieved', id))) !== null ? 'request_retrieved' : 'pending';
+        : (await store.get(key('declined', id))) !== null ? 'declined'
+        : s.expiresAt <= now.getTime() || (await store.get(key('cancelled', id))) !== null ? 'expired'
+        : (await store.get(key('retrieved', id))) !== null ? 'request_retrieved' : 'pending';
       return { id, status, verifier: { name: listing.name }, expiresAt: new Date(s.expiresAt).toISOString(), serverTime: now.toISOString(), ...(result ? { result } : {}) };
+    },
+
+    async cancelSession(id) {
+      const s = ID.test(id) ? await read<SessionRecord>(key('session', id)) : null;
+      // The open marker is taken exactly once: a response finalising meanwhile wins, or this does.
+      if (!s || (await store.take(key('open', s.requestId))) === null) return false;
+      await store.put(key('cancelled', id), '1', SESSION_KEEP_SECONDS);
+      await store.take(key('key', s.requestId));
+      await store.take(key('request', s.requestId));
+      return true;
     },
   };
 }
