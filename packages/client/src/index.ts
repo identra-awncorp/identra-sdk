@@ -179,7 +179,11 @@ export function serverClockOffset(serverTime: string, localNow: number): number 
   return Number.isNaN(server) ? 0 : server - localNow;
 }
 
-/** True when `qr` is exactly `openid4vp://?client_id=x509_hash:…&request_uri=<apiOrigin>/oid4vp/request/<id>`. */
+/**
+ * True when `qr` is exactly `openid4vp://?client_id=<id>&request_uri=<apiOrigin>/oid4vp/request/<id>`, the client_id being
+ * `x509_hash:…` (a verifier on Identra's trust list) or `decentralized_identifier:did:certnet:…` (a verifier recognised
+ * through CertNet, OpenID4VP 1.0 section 5.9.3).
+ */
 export function isValidVerifierQr(qr: string, apiOrigin = DEFAULT_API_ORIGIN): boolean {
   const prefix = 'openid4vp://?';
   if (qr.length > MAX_QR_LENGTH || !qr.startsWith(prefix)) return false;
@@ -187,7 +191,8 @@ export function isValidVerifierQr(qr: string, apiOrigin = DEFAULT_API_ORIGIN): b
   const names: string[] = [];
   params.forEach((_, name) => names.push(name));
   if (names.length !== 2 || !names.includes('client_id') || !names.includes('request_uri')) return false;
-  if (!/^x509_hash:[A-Za-z0-9_-]{43}$/.test(params.get('client_id') ?? '')) return false;
+  const clientId = params.get('client_id') ?? '';
+  if (!/^x509_hash:[A-Za-z0-9_-]{43}$/.test(clientId) && !(clientId.startsWith('decentralized_identifier:') && CERTNET_DID.test(clientId.slice('decentralized_identifier:'.length)))) return false;
   const requestBase = `${apiOrigin.replace(/\/+$/, '')}/oid4vp/request/`;
   const requestUri = params.get('request_uri') ?? '';
   return requestUri.startsWith(requestBase) && /^[A-Za-z0-9_-]{16,256}$/.test(requestUri.slice(requestBase.length));

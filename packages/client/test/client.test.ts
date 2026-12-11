@@ -164,6 +164,12 @@ test('the QR must be exactly openid4vp://?client_id=x509_hash:…&request_uri=<a
   ]) {
     assert.equal(isValidVerifierQr(bad), false, bad.slice(0, 120));
   }
+  // A verifier recognised through CertNet: client_id decentralized_identifier:<did:certnet DID>, nothing else.
+  const didQr = (clientId: string) => `openid4vp://?client_id=${encodeURIComponent(clientId)}&request_uri=${encodeURIComponent(uri)}`;
+  assert.equal(isValidVerifierQr(didQr('decentralized_identifier:did:certnet:testnet:115ed62415a89bbfc878371076180216')), true);
+  for (const bad of ['decentralized_identifier:did:web:evil.example', 'decentralized_identifier:did:certnet:othernet:abc', 'decentralized_identifier:', 'did:certnet:testnet:abc', 'decentralized_identifier:did:certnet:testnet:a/b']) {
+    assert.equal(isValidVerifierQr(didQr(bad)), false, bad);
+  }
   // A development deployment keeps canonical identifiers, but a client may name another canonical origin.
   assert.equal(isValidVerifierQr(QR.replace(encodeURIComponent(API), encodeURIComponent('https://other.example')), 'https://other.example'), true);
 });
