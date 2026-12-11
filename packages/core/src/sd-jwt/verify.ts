@@ -12,7 +12,7 @@ import { ErrorCodes, TrustListUnavailableError, type Check, type CheckId, type E
 import { sanitizeIssuerDisplayName } from '../text.js';
 import type { ParsedCertificate } from '../x509/parse.js';
 import { disclosureSegments, jsonDepthExceeds, MAX_JSON_DEPTH, parseSdJwt, sdShapeProblem, type ParsedSdJwt } from './compact.js';
-import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, productStageVct, SD_JWT_LIMITS, VCT } from './credential-types.js';
+import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, PRODUCT_STAGE_VCT_PREFIX, productStageVct, SD_JWT_LIMITS, VCT } from './credential-types.js';
 import { checkHolderBinding } from './holder-binding.js';
 
 export interface VerifyCredentialOptions {
@@ -161,6 +161,8 @@ async function resolveIssuerKey(o: VerifyCredentialOptions, kid: unknown, iss: s
 async function checkDidIssuerTrust(o: VerifyCredentialOptions, did: string, p: Record<string, unknown>): Promise<string | null> {
   const untrusted = (detail: string) => new Failure(ErrorCodes.ISSUER_NOT_TRUSTED, detail);
   let vct = p['vct'] as string;
+  // The per-stage types are only registry lookup keys, never a credential's own vct (defence in depth).
+  if (vct.startsWith(PRODUCT_STAGE_VCT_PREFIX)) throw untrusted('a stage type is a registry key, not a credential type');
   // A product event: the registry is asked about its stage, the DID path's counterpart of the
   // trust list's cong_doan (an issuer recognised for another stage, or only for VCT.productEvent, is not trusted).
   if (vct === VCT.productEvent) {

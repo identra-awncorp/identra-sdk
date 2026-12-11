@@ -221,6 +221,13 @@ describe('issuer_trust on the DID path', () => {
     assert.equal(r.ok, true, JSON.stringify(codes(r)));
     assert.equal(r.credential?.trustPath === 'did' && r.credential.issuerDisplayName, DISPLAY_NAME);
   });
+  test('a credential whose own vct is a stage type is refused with no registry request (the stage types are lookup keys only)', async () => {
+    const stage = productStageVct('san_xuat')!;
+    const compact = await crafted({ payload: didPayload({ vct: stage }) });
+    const w = await dpkiWorld({ routes: { [tirUrl(DID, stage)]: json(tirBody({ vcTypes: [stage] })) } });
+    expect(await verifyStoredCredential(compact, { ...w.options, supportedVcts: [stage] }), 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
+    assert.equal(w.callsTo(tirUrl(DID, stage)), 0);
+  });
 });
 
 describe('the issuer display name on the DID path (ADR-0020 decision 13)', () => {
