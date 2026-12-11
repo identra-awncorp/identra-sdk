@@ -61,9 +61,12 @@ export function createStatusListChecker(options: {
   async function checkOnCertNet(ref: { statusListId: unknown; idx: number }, did: unknown): Promise<'valid' | 'revoked' | 'suspended' | 'unavailable'> {
     if (!certnetStatusLists || !didResolver || !isCertNetDid(did)) return 'unavailable';
     if (typeof ref.statusListId !== 'string' || !CERTNET_STATUS_LIST_ID.test(ref.statusListId)) return 'unavailable';
-    const [resolution, list] = await Promise.all([didResolver.resolve(did), certnetStatusLists.fetchList(ref.statusListId)]);
+    // The DID first: no list request for a DID the resolver refuses (another network, unknown, deactivated).
+    const resolution = await didResolver.resolve(did);
     const controller = resolution.didDocument ? resolution.didDocumentMetadata['controllerAddress'] : undefined;
-    if (typeof controller !== 'string' || controller === '' || !list || list.owner !== controller) return 'unavailable';
+    if (typeof controller !== 'string' || controller === '') return 'unavailable';
+    const list = await certnetStatusLists.fetchList(ref.statusListId);
+    if (!list || list.owner !== controller) return 'unavailable';
     // Strictly below maxIndex: the contract does not say whether maxIndex itself is an index.
     if (ref.idx >= list.maxIndex) return 'unavailable';
     return list.entries.get(ref.idx) ?? 'valid';

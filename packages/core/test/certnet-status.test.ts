@@ -229,8 +229,9 @@ describe('the checker with certnetStatusLists', () => {
 
   test('a DID without controllerAddress (or with an unusable one) is unavailable', async () => {
     for (const route of [json(didBody()), json(didBody({ metadata: { deactivated: false } })), controllerDid(''), controllerDid(42), controllerDid(null), { status: 404, body: '' }, { status: 503, body: '' }]) {
-      const { checker, ref } = await world({ didRoute: route });
+      const { checker, ref, g } = await world({ didRoute: route });
       assert.equal(await checker.check(ref(0), { did: DID }), 'unavailable', JSON.stringify(route));
+      assert.equal(g.calls.length, 0, 'no list request without a usable controller');
     }
     // A resolver of its own whose metadata holds a non-string controller.
     const w = await dpkiWorld();
