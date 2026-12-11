@@ -12,7 +12,7 @@ import {
   parseUtcInstant,
   PRODUCT_CHAIN_LIMITS,
   verifyProductChain,
-  type DidResolver,
+  type CertNetStatusLists, type DidResolver,
   type DidTrustRegistry,
   type HttpFetch,
   type ProductChainResult,
@@ -129,7 +129,8 @@ export function createProductVerifier(options: {
    * DID-signed event fails DID_RESOLUTION_FAILED, as before. A DID issuer's status lists are still
    * read from the canonical API only.
    */
-  dpki?: { resolver: DidResolver; trustRegistry: DidTrustRegistry };
+  /** `statusLists`, optional: createCertNetStatusLists for the same gateway, for events whose status is a list on CertNet. */
+  dpki?: { resolver: DidResolver; trustRegistry: DidTrustRegistry; statusLists?: CertNetStatusLists };
 }): ProductVerifier {
   const canonical = options.canonicalApiOrigin ?? 'https://api-identra.awncorp.vn';
   const fetchFn = options.fetch ?? ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a));
@@ -148,7 +149,10 @@ export function createProductVerifier(options: {
   const chainValidator = createCertificateChainValidator({ trustedRoots: options.rootCertificates, verifier, hasher: webCryptoHasher });
   const trustRegistry = createSignedTrustListRegistry({ url: `${canonical}/trust-list`, fetch: lists, verifier, chainValidator, clock });
   const dpki = options.dpki ? { resolver: options.dpki.resolver, trustRegistry: options.dpki.trustRegistry } : undefined;
-  const statusChecker = createStatusListChecker({ fetch: lists, verifier, chainValidator, trustRegistry, clock, ...(dpki ? { didResolver: dpki.resolver } : {}) });
+  const statusLists = options.dpki?.statusLists;
+  const statusChecker = createStatusListChecker({
+    fetch: lists, verifier, chainValidator, trustRegistry, clock, ...(dpki ? { didResolver: dpki.resolver } : {}), ...(dpki && statusLists ? { certnetStatusLists: statusLists } : {}),
+  });
 
   return {
     async load(gtin, serial) {

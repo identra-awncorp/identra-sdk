@@ -91,3 +91,12 @@ test('malformed DID-path results are rejected, naming only the field', async () 
     assert.ok(!err.message.includes(LEAK));
   }
 });
+
+test('a session names the verifier DID only when it is a did:certnet DID (ADR-0020 addendum 2026-12-12)', async () => {
+  const withVerifier = (verifier: object) => ({ ...session('pending', undefined as never), verifier, result: undefined });
+  assert.deepEqual((await get(withVerifier({ name: 'NTD CertNet', did: DID }))).verifier, { name: 'NTD CertNet', did: DID });
+  for (const did of ['did:web:example.com', 'did:certnet:testnet:a#key-1', 42, null]) {
+    assert.deepEqual((await get(withVerifier({ name: 'NTD', did }))).verifier, { name: 'NTD' }, String(did));
+  }
+  assert.deepEqual((await get(withVerifier({ name: 'NTD' }))).verifier, { name: 'NTD' });
+});

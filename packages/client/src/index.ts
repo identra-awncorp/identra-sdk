@@ -41,7 +41,8 @@ export interface SessionResult {
 export interface VerificationSession {
   id: string;
   status: SessionStatus;
-  verifier: { name: string };
+  /** `did`: the verifier's did:certnet DID when it is recognised through CertNet (ADR-0020 addendum 2026-12-12); show it with the name. */
+  verifier: { name: string; did?: string };
   expiresAt: string;
   serverTime: string;
   /** Present only when the session is final (`verified` or `failed`). */
@@ -305,7 +306,7 @@ function parseSession(raw: unknown, requestedId: string): VerificationSession {
   const session: VerificationSession = {
     id,
     status: status as SessionStatus,
-    verifier: { name: verifier['name'] as string },
+    verifier: { name: verifier['name'] as string, ...(typeof verifier['did'] === 'string' && CERTNET_DID.test(verifier['did']) ? { did: verifier['did'] } : {}) },
     expiresAt,
     serverTime,
   };
