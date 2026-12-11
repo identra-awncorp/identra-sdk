@@ -81,6 +81,8 @@ export {
   type ProductChainEvent,
   type ProductChainResult,
   type ProductChainState,
+  type ProductDidEventView,
+  type ProductEventClaimsView,
   type ProductEventView,
   type VerifyProductChainOptions,
 } from './product/chain.js';

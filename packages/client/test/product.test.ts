@@ -3,6 +3,7 @@
 // security requirement 3) and how (no redirect, cookies, referrer or HTTP cache).
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
+import { createCertNetDidResolver, createCertNetTrustRegistry, type HttpFetch } from '@identra/sdk-core';
 import { createProductVerifier } from '@identra/sdk-client/product';
 import { CANONICAL, eventsPath, helpers, json, serve, type World } from './product-world.js';
 
@@ -13,7 +14,7 @@ after(server.close);
 const SERVER_TIME = '2026-11-18T10:00:00Z';
 const NO_SERVER_TIME = Symbol('absent');
 
-function setup(world: World, events: string[], serverTime: unknown = SERVER_TIME) {
+function setup(world: World, events: string[], serverTime: unknown = SERVER_TIME, dpki?: Parameters<typeof createProductVerifier>[0]['dpki']) {
   server.state.world = world;
   server.state.handlers = { [eventsPath()]: json(200, { gtin: GTIN, serial: SERIAL, events, ...(serverTime === NO_SERVER_TIME ? {} : { serverTime }) }) };
   server.state.requests = [];
@@ -22,7 +23,7 @@ function setup(world: World, events: string[], serverTime: unknown = SERVER_TIME
     calls.push({ url: String(input), init });
     return fetch(input, init);
   };
-  const verifier = createProductVerifier({ apiBaseUrl: server.baseUrl, rootCertificates: [world.root], fetch: recording, now: () => world.now.getTime() });
+  const verifier = createProductVerifier({ apiBaseUrl: server.baseUrl, rootCertificates: [world.root], fetch: recording, now: () => world.now.getTime(), ...(dpki ? { dpki } : {}) });
   return { verifier, calls, paths: () => calls.map((c) => c.url.slice(server.baseUrl.length)) };
 }
 
@@ -156,4 +157,41 @@ test('serverTime is a hint only: validated strictly, and a lying one changes no 
   for (const bad of ['tomorrow', 0, null, '2026-11-18T10:00:00+07:00', '2026-02-30T00:00:00Z', 'Wed, 18 Nov 2026 10:00:00 GMT']) {
     assert.equal((await setup(world, events, bad).verifier.load(GTIN, SERIAL)).state, 'invalid_response', String(bad));
   }
+});
+
+type Answer = { status: number; body: string } | Error;
+interface DidHelpers {
+  didProductWorld(): Promise<World & { routes: Record<string, Answer>; didChain(n?: number): Promise<string[]> }>;
+  DIDS: string[];
+  STAGES: string[];
+  didStatusUri(i: number): string;
+}
+const didHelpers = (await import(new URL('../../core/test-dist/helpers/product-dpki.js', import.meta.url).href)) as DidHelpers;
+const { GATEWAY } = (await import(new URL('../../core/test-dist/helpers/dpki.js', import.meta.url).href)) as { GATEWAY: string };
+
+test('with dpki, a DID-signed chain verifies: the gateway for each DID and its stage type, its status lists from the canonical API only; without dpki it is DID_RESOLUTION_FAILED', async () => {
+  const world = await didHelpers.didProductWorld();
+  const asked: string[] = [];
+  const gateway: HttpFetch = async (url) => {
+    asked.push(url);
+    const r = url.startsWith(`${GATEWAY}/`) ? world.routes[url] : undefined;
+    if (r === undefined || r instanceof Error) throw new Error('unreachable');
+    return { status: r.status, headers: { get: () => null }, text: async () => r.body };
+  };
+  const clock = { now: () => world.now };
+  const dpki = {
+    resolver: createCertNetDidResolver({ gatewayUrl: GATEWAY, network: 'local', fetch: gateway, clock }),
+    trustRegistry: createCertNetTrustRegistry({ gatewayUrl: GATEWAY, network: 'local', fetch: gateway }),
+  };
+  const events = await world.didChain(3);
+  const { verifier, paths } = setup(world, events, SERVER_TIME, dpki);
+  const view = await verifier.load(GTIN, SERIAL);
+  assert.equal(view.result!.state, 'verified', JSON.stringify(view.result!.events.map((e) => e.checks.filter((c) => !c.ok))));
+  assert.deepEqual(view.result!.events.map((e) => [e.didEvent?.issuerDid, e.event]), didHelpers.DIDS.map((did) => [did, undefined]));
+  assert.deepEqual(paths(), [eventsPath(), ...didHelpers.DIDS.map((_, i) => didHelpers.didStatusUri(i).slice(CANONICAL.length))]);
+  assert.ok(asked.every((u) => u.startsWith(`${GATEWAY}/v1/dids/`) || u.startsWith(`${GATEWAY}/v1/trust-registry/issuers/`)));
+  assert.ok(didHelpers.STAGES.every((s) => asked.some((u) => u.endsWith(encodeURIComponent(`/cong-doan/${s}`)))), 'each stage type asked');
+
+  const off = await setup(world, events).verifier.load(GTIN, SERIAL);
+  assert.deepEqual({ state: off.result!.state, code: off.result!.code }, { state: 'failed', code: 'DID_RESOLUTION_FAILED' });
 });

@@ -306,8 +306,8 @@ value as an OpenID4VP `x509_hash`.
 - Header of both: `{ alg: 'ES256', typ: 'dc+sd-jwt', x5c: [leaf, issuingCa] }`,
   no `kid`. `iss` = `https://api-identra.awncorp.vn/issuers/<name>`. A diploma
   of a DID issuer (section 11) has `{ alg: 'ES256', typ: 'dc+sd-jwt', kid:
-  '<did>#<fragment>' }`, no `x5c`, and `iss` = that DID; product events have no
-  DID form.
+  '<did>#<fragment>' }`, no `x5c`, and `iss` = that DID; so has a product event
+  of a DID issuer (ADR-0020 addendum; its stage is recognised per stage, section 11).
 - Metadata claims (`iss`, `vct`, `iat`, `nbf`, `exp`, `cnf`, `status`) are never
   disclosable; a presentation that delivers one through a disclosure is
   `DISCLOSURE_INVALID`.
@@ -1207,9 +1207,10 @@ interface ProductChainResult {
   complete: boolean;                               // state === 'verified'
   code: ErrorCode | null;                          // null unless failed (see 6)
   missingStages: CongDoan[];                       // the stages to come when in_progress, else []
-  events: Array<{ index: number; ok: boolean; checks: Check[]; event?: ProductEventView }>;
+  events: Array<{ index: number; ok: boolean; checks: Check[]; event?: ProductEventView; didEvent?: ProductDidEventView }>;
 }
-interface ProductEventView { congDoan; thoiDiem; diaDiem; moTa; maSanPham: string; issuer: { maToChuc; ten } }
+interface ProductEventView { congDoan; thoiDiem; diaDiem; moTa; maSanPham: string; issuer: { maToChuc; ten } }   // X.509-signed
+interface ProductDidEventView { congDoan; thoiDiem; diaDiem; moTa; maSanPham: string; issuerDid: string; issuerDisplayName: string | null }   // DID-signed
 ```
 
 1. Before any work: `events` not an array, empty, or with a non-string entry →
@@ -1341,7 +1342,8 @@ The path is a choice of each verifier: `verifyPresentation` /
 `verifyStoredCredential` take it only with the option `dpki: { resolver,
 trustRegistry }`; without it a credential with a DID `kid` fails
 `did_resolution` with `DID_RESOLUTION_FAILED`. The public product page
-(section 10) does not enable it. Gateway URL and network are deployment
+(section 10) enables it when the website is built with CertNet
+(`createProductVerifier({ ..., dpki })`). Gateway URL and network are deployment
 configuration:
 
 - `createCertNetDidResolver({ gatewayUrl, network, fetch, clock, cacheSeconds = 60, maxEntries = 100 })`
@@ -1414,8 +1416,16 @@ credentials that a historic document would confirm. Guidance for issuers:
   credential of that issuer with `DID_RESOLUTION_FAILED`: definitive, not "not
   checked yet".
 
-`issuer_trust` (step 7 of the DID path): a product event is `ISSUER_NOT_TRUSTED`
-without a request (the TIR has no stages yet). Otherwise `lookupIssuer(did, vct,
+`issuer_trust` (step 7 of the DID path): for a product event the type asked is
+not its `vct` but `productStageVct(cong_doan)` =
+`https://identra.awncorp.vn/vct/su-kien-vong-doi/v1/cong-doan/<cong_doan>`, the
+DID path's counterpart of the trust list's `cong_doan` (ADR-0020 addendum); a
+`cong_doan` outside `CONG_DOAN` is `ISSUER_NOT_TRUSTED` without a request, and a
+DID recognised only for another stage, or only for `VCT.productEvent`, is
+`ISSUER_NOT_TRUSTED`. `verifyProductChain` refuses a chain that mixes the two
+paths: an event whose signature verified on another path than the first such
+event is `CHAIN_BROKEN`; a DID-signed event is shown as `didEvent` (`issuerDid`,
+`issuerDisplayName`), an X.509 one as `event` as before. Then `lookupIssuer(did, vct,
 now)` asks `GET <gatewayUrl>/v1/trust-registry/issuers/<did>?vcType=<vct>` (both
 encoded; no `atTime`: the contract does not say what the gateway does without
 it, so the time is checked here) and trusts only a 200 whose `issuerDid` is

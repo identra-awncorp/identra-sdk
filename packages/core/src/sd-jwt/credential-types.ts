@@ -23,6 +23,18 @@ export const DIPLOMA_SD_DIGESTS = 10;
 export const PRODUCT_EVENT_CLAIMS = Object.freeze(['ma_san_pham', 'cong_doan', 'thoi_diem', 'dia_diem', 'mo_ta'] as const);
 export const CONG_DOAN = Object.freeze(['san_xuat', 'kiem_dinh', 'phan_phoi'] as const);
 
+/** The prefix of the per-stage types below. */
+export const PRODUCT_STAGE_VCT_PREFIX = `${VCT.productEvent}/cong-doan/`;
+/**
+ * The type a DID issuer must be recognised for in the CertNet trust registry to sign a product
+ * event of stage `congDoan` (ADR-0020 addendum on product events): `<VCT.productEvent>/cong-doan/<stage>`.
+ * Only a type to ask the registry about, never a credential's `vct` (that stays VCT.productEvent).
+ * Null for anything that is not one of CONG_DOAN, so no other string reaches a registry URL.
+ */
+export function productStageVct(congDoan: unknown): string | null {
+  return (CONG_DOAN as readonly unknown[]).includes(congDoan) ? `${PRODUCT_STAGE_VCT_PREFIX}${congDoan as string}` : null;
+}
+
 /** Metadata claims: always visible, never disclosable (ADR-0001, ADR-0008 section 6). */
 export const METADATA_CLAIMS: readonly string[] = Object.freeze(['iss', 'vct', 'iat', 'nbf', 'exp', 'cnf', 'status']);
 /** Names that can never be a disclosed claim name. */

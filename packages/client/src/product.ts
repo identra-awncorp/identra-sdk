@@ -1,7 +1,8 @@
 // @identra/sdk-client/product: the product page (ADR-0012) verifies a product's whole event chain
 // in the browser against the pinned root. Separate entry point: it carries sdk-core's verifier, and
 // the main entry must stay free of it. The only network requests are the events, the trust list
-// and the status lists the policy allows (never one on behalf of an issuer outside the trust list).
+// and the status lists the policy allows (never one on behalf of an issuer outside the trust list),
+// plus, with `dpki`, the CertNet gateway's two read paths for DID-signed events.
 import {
   createCertificateChainValidator,
   createMappedFetch,
@@ -11,12 +12,14 @@ import {
   parseUtcInstant,
   PRODUCT_CHAIN_LIMITS,
   verifyProductChain,
+  type DidResolver,
+  type DidTrustRegistry,
   type HttpFetch,
   type ProductChainResult,
 } from '@identra/sdk-core';
 import { webCryptoHasher, webCryptoVerifier } from '@identra/sdk-core/webcrypto';
 
-export type { ProductChainEvent, ProductChainResult, ProductChainState, ProductEventView } from '@identra/sdk-core';
+export type { ProductChainEvent, ProductChainResult, ProductChainState, ProductDidEventView, ProductEventClaimsView, ProductEventView } from '@identra/sdk-core';
 
 /** Cap on any response body: 20 events of 16 KB plus the envelope (also above the 256 KB trust list). */
 export const PRODUCT_RESPONSE_MAX_BYTES = PRODUCT_CHAIN_LIMITS.maxTotalBytes + 4096;
@@ -120,6 +123,13 @@ export function createProductVerifier(options: {
   fetch?: typeof fetch;
   /** Milliseconds since the epoch; defaults to Date.now. */
   now?: () => number;
+  /**
+   * The DID trust path (ADR-0020 addendum on product events): createCertNetDidResolver and
+   * createCertNetTrustRegistry over a fetch that reaches the CertNet gateway only. Without it a
+   * DID-signed event fails DID_RESOLUTION_FAILED, as before. A DID issuer's status lists are still
+   * read from the canonical API only.
+   */
+  dpki?: { resolver: DidResolver; trustRegistry: DidTrustRegistry };
 }): ProductVerifier {
   const canonical = options.canonicalApiOrigin ?? 'https://api-identra.awncorp.vn';
   const fetchFn = options.fetch ?? ((...a: Parameters<typeof fetch>) => globalThis.fetch(...a));
@@ -137,7 +147,8 @@ export function createProductVerifier(options: {
   const verifier = webCryptoVerifier;
   const chainValidator = createCertificateChainValidator({ trustedRoots: options.rootCertificates, verifier, hasher: webCryptoHasher });
   const trustRegistry = createSignedTrustListRegistry({ url: `${canonical}/trust-list`, fetch: lists, verifier, chainValidator, clock });
-  const statusChecker = createStatusListChecker({ fetch: lists, verifier, chainValidator, trustRegistry, clock });
+  const dpki = options.dpki ? { resolver: options.dpki.resolver, trustRegistry: options.dpki.trustRegistry } : undefined;
+  const statusChecker = createStatusListChecker({ fetch: lists, verifier, chainValidator, trustRegistry, clock, ...(dpki ? { didResolver: dpki.resolver } : {}) });
 
   return {
     async load(gtin, serial) {
@@ -170,7 +181,7 @@ export function createProductVerifier(options: {
       const now = clock.now();
       const result = await verifyProductChain(
         { gtin, serial, events: body['events'] },
-        { verifier, hasher: webCryptoHasher, chainValidator, trustRegistry, statusChecker, now },
+        { verifier, hasher: webCryptoHasher, chainValidator, trustRegistry, statusChecker, now, ...(dpki ? { dpki } : {}) },
       );
       const hint = serverMs === null ? {} : { serverTime: body['serverTime'] as string, clockSkewSeconds: Math.round((now.getTime() - serverMs) / 1000) };
       return view('ok', { result, ...hint });

@@ -208,7 +208,6 @@ export async function issueProductEvent(
   input: IssuerContext & { iss: string; status: { idx: number; uri: string }; claims: ProductEventClaims },
 ): Promise<string> {
   if ('cnfJwk' in input) fail('a product event has no holder binding (cnfJwk)');
-  if (hasDidKid(input.signer)) fail('a product event is issued on the X.509 trust path only (ADR-0020 section 5)');
   const claims = input.claims;
   exactKeys(claims, PRODUCT_EVENT_CLAIMS, ['prev']);
   for (const name of [...PRODUCT_EVENT_CLAIMS, 'prev'] as const) {

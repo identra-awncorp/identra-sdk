@@ -20,14 +20,26 @@ export const PRODUCT_CHAIN_LIMITS = Object.freeze({
 export type VerifyProductChainOptions = Omit<VerifyCredentialOptions, 'supportedVcts'>;
 
 /** The claims of a shown event; every value a string of 1 to 500 characters. */
-export interface ProductEventView {
+export interface ProductEventClaimsView {
   congDoan: string;
   thoiDiem: string;
   diaDiem: string;
   moTa: string;
   maSanPham: string;
+}
+
+/** A shown event signed on the X.509 trust path. */
+export interface ProductEventView extends ProductEventClaimsView {
   /** From the trust list: who signed it. */
   issuer: { maToChuc: string; ten: string };
+}
+
+/** A shown event signed on the DID trust path (ADR-0020 addendum): show the name with the DID, never instead of it. */
+export interface ProductDidEventView extends ProductEventClaimsView {
+  /** The signer's DID (= `iss`). */
+  issuerDid: string;
+  /** The name the CertNet trust registry gives for this DID and this stage's type (productStageVct); null when it gave no usable one. */
+  issuerDisplayName: string | null;
 }
 
 export interface ProductChainEvent {
@@ -36,8 +48,12 @@ export interface ProductChainEvent {
   ok: boolean;
   /** The checks of verifyStoredCredential, then `product_chain`; only `product_chain` at index 3 and later. */
   checks: Check[];
-  /** Only when every check but `status` passed: a revoked, suspended or unverifiable step is shown in red. */
+  /**
+   * Only when every check but `status` passed: a revoked, suspended or unverifiable step is shown in red.
+   * `event` for an X.509-signed event, `didEvent` for a DID-signed one (never both).
+   */
   event?: ProductEventView;
+  didEvent?: ProductDidEventView;
 }
 
 /** The one verdict for the page. */
@@ -76,8 +92,9 @@ const SKEW_MS = SD_JWT_LIMITS.clockSkewSeconds * 1000;
  * `prevHash` is the hash of the event before it in the list as received (any validity);
  * `prevTime` that event's thoi_diem when its own product_chain check passed.
  */
-function chainCheck(p: Record<string, unknown>, index: number, code: string, prevHash: string | null, prevTime: number | null): Check {
+function chainCheck(p: Record<string, unknown>, index: number, code: string, prevHash: string | null, prevTime: number | null, mixed: boolean): Check {
   if (p['vct'] !== VCT.productEvent) return broken('not a product event');
+  if (mixed) return broken('the chain mixes the X.509 and DID trust paths');
   if (!VIEW_CLAIMS.every((k) => isProductString(p[k]))) {
     return { id: 'product_chain', ok: false, code: ErrorCodes.MALFORMED, detail: 'product event claims are missing, not strings or longer than 500 characters' };
   }
@@ -105,7 +122,10 @@ const failed = (code: ErrorCode, events: ProductChainEvent[] = []): ProductChain
 /**
  * Verifies the events of one product, in the order received, against the product being viewed.
  * Events are verified one after another, so each status list and the trust list are fetched at
- * most once (the checker and registry caches answer the later events).
+ * most once (the checker and registry caches answer the later events). DID-signed events need
+ * `options.dpki` (else DID_RESOLUTION_FAILED). One chain, one trust path: an event whose signature
+ * verified on another path than the first such event of the list is CHAIN_BROKEN (ADR-0020 addendum),
+ * so a party recognised on CertNet can never extend a chain begun under Identra's trust list, nor the reverse.
  */
 export async function verifyProductChain(
   input: { gtin: string; serial: string; events: unknown },
@@ -120,6 +140,7 @@ export async function verifyProductChain(
   const events: ProductChainEvent[] = [];
   let prevHash: string | null = null;
   let prevTime: number | null = null;
+  let chainPath: 'x509' | 'did' | undefined;
   for (const [index, compact] of compacts.entries()) {
     // No stage exists after phan_phoi: not parsed, no crypto, no request.
     if (index >= CONG_DOAN.length) {
@@ -134,7 +155,9 @@ export async function verifyProductChain(
     const parsed = r.credential ? parseSdJwt(compact) : null;
     if (parsed?.ok) {
       const p = parsed.sdJwt.payload;
-      const link = chainCheck(p, index, code, prevHash, prevTime);
+      const credential = r.credential!;
+      chainPath ??= credential.trustPath;
+      const link = chainCheck(p, index, code, prevHash, prevTime, credential.trustPath !== chainPath);
       checks.push(link);
       // Only a step whose own link holds dates the next one (a future-dated step cannot block it).
       if (link.ok) time = parseUtcInstant(p['thoi_diem']);
@@ -142,7 +165,9 @@ export async function verifyProductChain(
       // well-formed strings): free text of anyone else never reaches the page.
       if (checks.every((c) => c.ok || c.id === 'status')) {
         const s = (k: string) => p[k] as string;
-        out.event = { congDoan: s('cong_doan'), thoiDiem: s('thoi_diem'), diaDiem: s('dia_diem'), moTa: s('mo_ta'), maSanPham: s('ma_san_pham'), issuer: r.credential!.issuer! };
+        const claims = { congDoan: s('cong_doan'), thoiDiem: s('thoi_diem'), diaDiem: s('dia_diem'), moTa: s('mo_ta'), maSanPham: s('ma_san_pham') };
+        if (credential.trustPath === 'did') out.didEvent = { ...claims, issuerDid: credential.issuerDid, issuerDisplayName: credential.issuerDisplayName };
+        else out.event = { ...claims, issuer: credential.issuer! };
       }
     } else {
       checks.push({ id: 'product_chain', ok: false, code: ErrorCodes.SKIPPED, skipped: true });

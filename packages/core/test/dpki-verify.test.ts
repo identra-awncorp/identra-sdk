@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
   base64UrlEncode, createPresentation, createStatusList, createStatusListChecker, createStatusListToken, decodeJws, didJwkResolver, ErrorCodes, issueDiploma,
-  issueProductEvent, signJws, utf8Encode, VCT, verifyDidStatusListToken, verifyPresentation, verifyStoredCredential, type CredentialVerificationResult,
+  issueProductEvent, productStageVct, signJws, utf8Encode, VCT, verifyDidStatusListToken, verifyPresentation, verifyStoredCredential, type CredentialVerificationResult,
 } from '@identra/sdk-core';
 import { webCryptoHasher, webCryptoVerifier } from '@identra/sdk-core/webcrypto';
 import { NOW, x5c } from './helpers/pki.js';
@@ -207,12 +207,19 @@ describe('issuer_trust on the DID path', () => {
     }
     assert.equal((await withRegistry(async () => ({ trusted: true }))).ok, true);
   });
-  test('a product event on the DID path is ISSUER_NOT_TRUSTED without asking the registry', async () => {
+  test('a product event on the DID path asks the registry about its stage type only (ADR-0020 addendum): recognised for VCT.productEvent alone is not enough', async () => {
     const event = { ma_san_pham: '(01)09520123456788(21)A1', cong_doan: 'san_xuat', thoi_diem: '2026-05-30T00:00:00Z', dia_diem: 'HN', mo_ta: 'lô 1' };
-    const w = await dpkiWorld({ routes: { [tirUrl(DID, VCT.productEvent)]: json(tirBody({ vcTypes: [VCT.productEvent] })) } });
-    const r = await verifyStoredCredential(await crafted({ payload: { ...didPayload({ vct: VCT.productEvent }), ...event } }), w.options);
-    expect(r, 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
-    assert.equal(w.callsTo(tirUrl(DID, VCT.productEvent)), 0);
+    const stage = productStageVct('san_xuat')!;
+    const compact = await crafted({ payload: { ...didPayload({ vct: VCT.productEvent }), ...event } });
+    const options = (w: Awaited<ReturnType<typeof dpkiWorld>>) => ({ ...w.options, supportedVcts: [VCT.productEvent] });
+    const generic = await dpkiWorld({ routes: { [tirUrl(DID, VCT.productEvent)]: json(tirBody({ vcTypes: [VCT.productEvent] })), [tirUrl(DID, stage)]: json(tirBody({ vcTypes: [VCT.productEvent] })) } });
+    expect(await verifyStoredCredential(compact, options(generic)), 'issuer_trust', ErrorCodes.ISSUER_NOT_TRUSTED);
+    assert.equal(generic.callsTo(tirUrl(DID, VCT.productEvent)), 0);
+    assert.equal(generic.callsTo(tirUrl(DID, stage)), 1);
+    const staged = await dpkiWorld({ routes: { [tirUrl(DID, stage)]: json(tirBody({ vcTypes: [stage] })) } });
+    const r = await verifyStoredCredential(compact, options(staged));
+    assert.equal(r.ok, true, JSON.stringify(codes(r)));
+    assert.equal(r.credential?.trustPath === 'did' && r.credential.issuerDisplayName, DISPLAY_NAME);
   });
 });
 
@@ -400,7 +407,7 @@ describe('issuance with a DID signer', () => {
     assert.ok(decoded.ok);
     assert.deepEqual(decoded.jws.header, { typ: 'dc+sd-jwt', kid: KID, alg: 'ES256' });
   });
-  test('refused: x5c and a DID kid, iss not the DID, a kid not did:certnet, a status URI outside the DID form, a product event', async () => {
+  test('refused: x5c and a DID kid, iss not the DID, a kid not did:certnet, a status URI outside the DID form, a product event whose iss is not its DID', async () => {
     const x509 = (await issuerContext()).signer;
     await assert.rejects(diploma(Object.assign({ ...x509 }, { kid: KID })), TypeError);
     await assert.rejects(diploma(issuerSigner, { iss: OTHER_DID }), TypeError);
@@ -412,10 +419,11 @@ describe('issuance with a DID signer', () => {
     for (const uri of [`${DID}/status/1`, `${DID_STATUS.uri}?x=1`, 'https://truong-did.example.vn/status/1']) {
       await assert.rejects(diploma(issuerSigner, { status: { idx: 1, uri } }), TypeError, uri);
     }
+    // A product event with a DID signer is issued since the ADR-0020 addendum (product-chain-dpki.test.ts), with the same DID rules.
     await assert.rejects(issueProductEvent({
-      ...didIssuerContext(), iss: DID, status: DID_STATUS,
+      ...didIssuerContext(), iss: OTHER_DID, status: DID_STATUS,
       claims: { ma_san_pham: '(01)09520123456788(21)A1', cong_doan: 'san_xuat', thoi_diem: '2026-05-30T00:00:00Z', dia_diem: 'HN', mo_ta: 'lô 1' },
-    }), /X\.509 trust path only/);
+    }), /iss must be the DID of the signer kid/);
   });
   test('signJws and createStatusListToken: a DID kid goes into the header, never with x5c', async () => {
     const jws = decodeJws(await signJws({ typ: 'x' }, utf8Encode('{}'), issuerSigner), 4096);

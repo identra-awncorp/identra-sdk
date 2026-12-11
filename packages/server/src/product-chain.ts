@@ -63,7 +63,8 @@ export async function appendProductEvent(input: AppendProductEventInput): Promis
     const r = await verifyProductChain({ gtin, serial, events: existing }, verify);
     if (r.state === 'verified') throw new ProductChainRefusedError(CONG_DOAN.length, 'CHAIN_BROKEN');
     if (r.state === 'failed') throw new ProductChainRefusedError(...firstFailure(r));
-    after = { compact: existing.at(-1)!, thoiDiem: r.events.at(-1)!.event!.thoiDiem };
+    const last = r.events.at(-1)!;
+    after = { compact: existing.at(-1)!, thoiDiem: (last.event ?? last.didEvent)!.thoiDiem };
   }
   const expected = CONG_DOAN[existing.length]!;
   if (claims?.congDoan !== expected) throw new TypeError(`congDoan must be ${expected} here`);

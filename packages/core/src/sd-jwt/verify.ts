@@ -12,7 +12,7 @@ import { ErrorCodes, TrustListUnavailableError, type Check, type CheckId, type E
 import { sanitizeIssuerDisplayName } from '../text.js';
 import type { ParsedCertificate } from '../x509/parse.js';
 import { disclosureSegments, jsonDepthExceeds, MAX_JSON_DEPTH, parseSdJwt, sdShapeProblem, type ParsedSdJwt } from './compact.js';
-import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, SD_JWT_LIMITS, VCT } from './credential-types.js';
+import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, productStageVct, SD_JWT_LIMITS, VCT } from './credential-types.js';
 import { checkHolderBinding } from './holder-binding.js';
 
 export interface VerifyCredentialOptions {
@@ -160,10 +160,17 @@ async function resolveIssuerKey(o: VerifyCredentialOptions, kid: unknown, iss: s
 /** Step 7 on the DID path (ADR-0020 decisions 5 and 11); the trusted answer's display name (decision 13), or null. */
 async function checkDidIssuerTrust(o: VerifyCredentialOptions, did: string, p: Record<string, unknown>): Promise<string | null> {
   const untrusted = (detail: string) => new Failure(ErrorCodes.ISSUER_NOT_TRUSTED, detail);
-  if (p['vct'] === VCT.productEvent) throw untrusted('product events have no DID trust path');
+  let vct = p['vct'] as string;
+  // A product event: the registry is asked about its stage, the DID path's counterpart of the
+  // trust list's cong_doan (an issuer recognised for another stage, or only for VCT.productEvent, is not trusted).
+  if (vct === VCT.productEvent) {
+    const stageVct = productStageVct(p['cong_doan']);
+    if (stageVct === null) throw untrusted('a product event without a known cong_doan has no DID trust path');
+    vct = stageVct;
+  }
   let answer: Awaited<ReturnType<DidTrustRegistry['lookupIssuer']>>;
   try {
-    answer = await o.dpki!.trustRegistry.lookupIssuer(did, p['vct'] as string, o.now);
+    answer = await o.dpki!.trustRegistry.lookupIssuer(did, vct, o.now);
   } catch (e) {
     if (e instanceof TrustListUnavailableError) throw new Failure(ErrorCodes.TRUST_LIST_UNAVAILABLE, 'no usable answer from the DID trust registry');
     throw untrusted('DID trust registry failed');
