@@ -14,6 +14,7 @@ import {
   type ErrorCode,
   type IssuerContext,
   type ProductChainResult,
+  type StatusReference,
   type VerifyProductChainOptions,
 } from '@identra/sdk-core';
 
@@ -35,7 +36,7 @@ export interface AppendProductEventInput extends IssuerContext {
   /** The stored events of this product, in order; [] for the first stage. */
   existing: string[];
   iss: string;
-  status: { idx: number; uri: string };
+  status: StatusReference;
   claims: { congDoan: CongDoan; thoiDiem: string; diaDiem: string; moTa: string };
   /** Verification of `existing` (pinned root, trust list, status lists). */
   verify: VerifyProductChainOptions;
