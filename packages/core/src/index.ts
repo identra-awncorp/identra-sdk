@@ -54,6 +54,10 @@ export {
   type VerifiedStatusListToken,
 } from './status/token.js';
 export { createStatusListChecker, STATUS_CACHE_MAX_URIS, STATUS_LIST_MAX_FRESH_SECONDS } from './status/checker.js';
+export {
+  CERTNET_STATUS_CACHE_MAX_LISTS, CERTNET_STATUS_LIST_ID, CERTNET_STATUS_LIST_MAX_BYTES, createCertNetStatusLists, parseCertNetStatusList,
+  type CertNetEntryStatus, type CertNetStatusList, type CertNetStatusLists,
+} from './status/certnet.js';
 export { MAX_TOKEN_LIFETIME_SECONDS, type TokenFailure, type TokenFailureReason } from './signed-token.js';
 export type { SeenStore } from './token-cache.js';
 export {

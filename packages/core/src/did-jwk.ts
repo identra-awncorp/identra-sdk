@@ -71,15 +71,20 @@ export type DidKeyResult =
  * deactivated DID or a document of another DID is DID_RESOLUTION_FAILED, no such `assertionMethod`
  * method is KEY_NOT_FOUND, and a method whose key is not a valid EC P-256 key is ALG_NOT_ALLOWED.
  */
-export async function resolveDidVerificationKey(kid: unknown, resolver: DidResolver): Promise<DidKeyResult> {
+export async function resolveDidVerificationKey(
+  kid: unknown,
+  resolver: DidResolver,
+  /** The verification relationship the key must be listed in: `assertionMethod` (credentials, status lists) or `authentication` (a verifier's request objects). */
+  relationship: 'assertionMethod' | 'authentication' = 'assertionMethod',
+): Promise<DidKeyResult> {
   try {
-    return await resolveKey(kid, resolver);
+    return await resolveKey(kid, resolver, relationship);
   } catch {
     return { ok: false, code: ErrorCodes.DID_RESOLUTION_FAILED, detail: 'unusable resolver output' };
   }
 }
 
-async function resolveKey(kid: unknown, resolver: DidResolver): Promise<DidKeyResult> {
+async function resolveKey(kid: unknown, resolver: DidResolver, relationship: 'assertionMethod' | 'authentication'): Promise<DidKeyResult> {
   const notFound = (detail: string): DidKeyResult => ({ ok: false, code: ErrorCodes.KEY_NOT_FOUND, detail });
   const failed = (detail: string): DidKeyResult => ({ ok: false, code: ErrorCodes.DID_RESOLUTION_FAILED, detail });
   const parts = splitDidUrl(kid);
@@ -100,9 +105,10 @@ async function resolveKey(kid: unknown, resolver: DidResolver): Promise<DidKeyRe
     return failed('no DID document for this DID');
   }
   if ((result.didDocumentMetadata as { deactivated?: unknown } | undefined)?.deactivated === true) return failed('the DID is deactivated');
-  const asserted = Array.isArray(doc.assertionMethod) && doc.assertionMethod.includes(kid as string);
+  const listed = doc[relationship];
+  const asserted = Array.isArray(listed) && listed.includes(kid as string);
   const method = Array.isArray(doc.verificationMethod) ? doc.verificationMethod.find((m) => m?.id === kid) : undefined;
-  if (!asserted || method?.controller !== did) return notFound('no assertionMethod verification method of this DID for kid');
+  if (!asserted || method?.controller !== did) return notFound(`no ${relationship} verification method of this DID for kid`);
   const jwk = normalizeEcPublicJwk(method.publicKeyJwk);
   if (!jwk) return { ok: false, code: ErrorCodes.ALG_NOT_ALLOWED, detail: 'the key of kid is not a valid EC P-256 public key' };
   return { ok: true, publicJwk: jwk };

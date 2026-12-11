@@ -2,7 +2,8 @@
 // and 6, vc-api.md section 6, docs/architecture.md section 9). Protocol operations return a ready HTTP
 // response and never throw for bad input from the network; they throw only when a dependency fails.
 import {
-  base64UrlEncode, claimSetsNested, MAX_CLAIM_SETS, signJws, utf8Encode, verifyPresentation,
+  base64UrlEncode, claimSetsNested, isCertNetDid, MAX_CLAIM_SETS, resolveDidVerificationKey, sanitizeIssuerDisplayName, signJws, splitDidUrl, utf8Encode,
+  VERIFIER_ROLE_TYPE, verifyPresentation,
   type Check, type Clock, type ErrorCode, type RandomSource, type Signer, type VerifyCredentialOptions,
 } from '@identra/sdk-core';
 import type { JWK } from 'jose';
@@ -64,7 +65,13 @@ export interface SessionResource {
 export interface PresentationVerifierConfig {
   /** Canonical API origin, e.g. `https://api-identra.awncorp.vn`; request and response URIs live under `/oid4vp/`. */
   apiOrigin: string;
-  /** The `request` signer: x5c [leaf, issuing CA]. Its fingerprint is the client_id. */
+  /**
+   * The `request` signer: x5c [leaf, issuing CA], whose fingerprint is the client_id (`x509_hash:`); or, on the DID
+   * trust path (ADR-0020 addendum 2026-12-12), a DID signer (`kid` a did:certnet DID URL, no x5c) whose key is an
+   * `authentication` key of the DID: the client_id is then `decentralized_identifier:<did>` and `verification.dpki`
+   * is required. Such a verifier counts as listed while the CertNet trust registry recognises its DID for
+   * VERIFIER_ROLE_TYPE (TEMPORARY: CertNet 0.2 has no verifier registry).
+   */
   signer: Signer;
   /**
    * How presentations are verified (verifyPresentation); the server's own lists. With `dpki` the DID
@@ -101,8 +108,10 @@ export interface HandledResponse { response: HttpResponse; outcome: ResponseOutc
 
 export interface PresentationVerifier {
   readonly clientId: string;
-  /** Display name of this verifier in the trust list, refreshed at most hourly. */
+  /** Display name of this verifier in the trust list (DID path: the CertNet trust registry name, else the DID), refreshed at most hourly. */
   readonly name: string;
+  /** The verifier's DID on the DID path, else null. */
+  readonly did: string | null;
   createSession(input: { scenario: string }): Promise<CreateSessionResult>;
   /** Null when this verifier holds no such request (unknown, expired or final): a server with several verifiers tries the next; with none left, 404. */
   requestObject(requestId: string): Promise<HttpResponse | null>;
@@ -130,14 +139,28 @@ function onlyPresentation(vpToken: unknown): string | null {
 }
 
 /**
- * Validates the request certificate (profile `request`) and looks it up in the trust list: it must
- * be there with purpose `request` and the organisation of the certificate, or this throws.
- * createSession repeats the lookup at most once an hour.
+ * Who signs the request objects: the client_id, the DID (DID path) and how to tell whether the verifier is still
+ * recognised (its name, or null when not). X.509: the certificate validates for profile `request` and is in the trust
+ * list with purpose `request` and its organisation. DID: the signer's key is an `authentication` key of its DID now,
+ * and the CertNet trust registry recognises the DID for VERIFIER_ROLE_TYPE (name: the registry's, sanitised, else the DID).
  */
-export async function createPresentationVerifier(config: PresentationVerifierConfig): Promise<PresentationVerifier> {
-  const { apiOrigin, signer, verification, random, clock, store } = config;
-  if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(apiOrigin)) throw new TypeError('apiOrigin must be https://host[:port]');
-  if (signer?.alg !== 'ES256' || !Array.isArray(signer.x5c) || signer.x5c.length !== 2) throw new TypeError('signer must be an ES256 signer with x5c [leaf, issuing CA]');
+async function requestIdentity(signer: Signer, verification: PresentationVerifierConfig['verification'], clock: Clock) {
+  if (signer?.alg !== 'ES256') throw new TypeError('signer must be an ES256 signer');
+  if (typeof signer.kid === 'string' && signer.kid.startsWith('did:')) {
+    const did = splitDidUrl(signer.kid)?.did;
+    if (signer.x5c !== undefined || !isCertNetDid(did)) throw new TypeError('a DID request signer has a did:certnet kid and no x5c');
+    const dpki = verification.dpki;
+    if (!dpki) throw new TypeError('a DID request signer needs verification.dpki');
+    const key = await resolveDidVerificationKey(signer.kid, dpki.resolver, 'authentication');
+    if (!key.ok) throw new Error(`the request key is not an authentication key of ${did}: ${key.code}`);
+    if (key.publicJwk.x !== signer.publicJwk?.x || key.publicJwk.y !== signer.publicJwk?.y) throw new Error(`the request key differs from the key ${signer.kid} of the DID document`);
+    const listedName = async (): Promise<string | null> => {
+      const trust = await dpki.trustRegistry.lookupIssuer(did, VERIFIER_ROLE_TYPE, clock.now());
+      return trust.trusted ? (sanitizeIssuerDisplayName(trust.displayName) ?? did) : null;
+    };
+    return { clientId: `decentralized_identifier:${did}`, did, listedName };
+  }
+  if (!Array.isArray(signer.x5c) || signer.x5c.length !== 2) throw new TypeError('signer must be an ES256 signer with x5c [leaf, issuing CA] or a did:certnet kid');
   const chain = await verification.chainValidator.validate({ x5c: signer.x5c, profile: 'request', now: clock.now() });
   if (!chain.ok || !chain.fingerprint || !chain.leaf) throw new Error(`the request certificate does not validate: ${chain.code}`);
   const fingerprint = chain.fingerprint;
@@ -147,8 +170,21 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     const entry = await verification.trustRegistry.lookup(fingerprint, clock.now());
     return entry && entry.mucDich === 'request' && entry.maToChuc === organisation ? entry.ten : null;
   };
+  return { clientId: `x509_hash:${fingerprint}`, did: null, listedName };
+}
+
+/**
+ * Validates the request certificate (profile `request`) and looks it up in the trust list: it must
+ * be there with purpose `request` and the organisation of the certificate, or this throws.
+ * createSession repeats the lookup at most once an hour.
+ */
+export async function createPresentationVerifier(config: PresentationVerifierConfig): Promise<PresentationVerifier> {
+  const { apiOrigin, signer, verification, random, clock, store } = config;
+  if (!/^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?$/.test(apiOrigin)) throw new TypeError('apiOrigin must be https://host[:port]');
+  const identity = await requestIdentity(signer, verification, clock);
+  const { clientId, did, listedName } = identity;
   const first = await listedName();
-  if (first === null) throw new Error('the request certificate is not in the trust list with purpose request');
+  if (first === null) throw new Error(did ? 'the verifier DID is not recognised as a verifier in the CertNet trust registry' : 'the request certificate is not in the trust list with purpose request');
   let listing = { name: first, listed: true, checkedAt: clock.now().getTime() };
   /** Re-checked at most once per TRUST_RECHECK_SECONDS; an unreadable trust list keeps the last answer and is tried again next time. */
   async function currentListing() {
@@ -166,7 +202,6 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
     if (!claimSetsNested(s.claimSets)) throw new TypeError(`scenario ${name}: claim sets must each be a proper subset of the one before, at most ${MAX_CLAIM_SETS}`);
     return [name, dcqlQueryOf(s)];
   }));
-  const clientId = `x509_hash:${fingerprint}`;
   const key = (kind: string, id: string) => `vp:${clientId}:${kind}:${id}`;
   const newId = () => base64UrlEncode(random.bytes(16));
   const read = async <T>(k: string): Promise<T | null> => {
@@ -284,6 +319,7 @@ export async function createPresentationVerifier(config: PresentationVerifierCon
 
   return {
     clientId,
+    did,
     get name() {
       return listing.name;
     },

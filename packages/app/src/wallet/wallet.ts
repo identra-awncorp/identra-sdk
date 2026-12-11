@@ -2,7 +2,7 @@
 // It builds the chain validator, the trust registry and the status checker once.
 import {
   createCertificateChainValidator, createSignedTrustListRegistry, createStatusListChecker, TRUST_LIST_TOKEN_MAX_BYTES, VCT,
-  type CertNetNetwork, type Clock, type DidResolver, type DidTrustRegistry, type Hasher, type HttpFetch, type RandomSource, type SeenStore, type Verifier,
+  type CertNetNetwork, type CertNetStatusLists, type Clock, type DidResolver, type DidTrustRegistry, type Hasher, type HttpFetch, type RandomSource, type SeenStore, type Verifier,
 } from '@identra/sdk-core';
 import type { CredentialVault } from '../credential-vault.js';
 import { nobleHasher, nobleVerifier } from '../crypto/noble.js';
@@ -42,8 +42,10 @@ export interface WalletConfig {
    * only through them. Unset: credentials of DID issuers are refused. `network`, optional: the
    * network the resolver was built for; when given, an offer declaring a DID of another network is
    * TRUST_PATH_UNSUPPORTED at resolve, before the PIN is used (without it that DID fails at accept).
+   * `statusLists`, optional: createCertNetStatusLists for the same gateway; without it a credential whose status is
+   * a list on CertNet (ADR-0020 addendum 2026-12-12) reads "could not be checked".
    */
-  dpki?: { resolver: DidResolver; trustRegistry: DidTrustRegistry; network?: CertNetNetwork };
+  dpki?: { resolver: DidResolver; trustRegistry: DidTrustRegistry; network?: CertNetNetwork; statusLists?: CertNetStatusLists };
 }
 
 /**
@@ -76,8 +78,10 @@ export function createWallet(config: WalletConfig) {
   const didNetwork = given?.network ?? null;
   if (didNetwork !== null && !['local', 'testnet', 'mainnet'].includes(didNetwork)) throw new TypeError('dpki.network must be local, testnet or mainnet');
   const dpki = given ? { resolver: given.resolver, trustRegistry: given.trustRegistry } : null;
+  if (given?.statusLists !== undefined && typeof given.statusLists?.fetchList !== 'function') throw new TypeError('dpki.statusLists must be CertNetStatusLists');
   const statusChecker = createStatusListChecker({
     fetch: listsFetch, verifier, chainValidator, trustRegistry, clock, ...(seen ? { seen } : {}), ...(dpki ? { didResolver: dpki.resolver } : {}),
+    ...(given?.statusLists ? { certnetStatusLists: given.statusLists } : {}),
   });
   const ctx: WalletContext = { keyStore, vault, fetch, random, clock, verifier, hasher, chainValidator, trustRegistry, statusChecker, dpki, didNetwork, supportedVcts, allowedOrigins };
 

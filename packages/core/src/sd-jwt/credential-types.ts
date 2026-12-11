@@ -35,6 +35,13 @@ export function productStageVct(congDoan: unknown): string | null {
   return (CONG_DOAN as readonly unknown[]).includes(congDoan) ? `${PRODUCT_STAGE_VCT_PREFIX}${congDoan as string}` : null;
 }
 
+/**
+ * The type a verifier's DID is recorded under in the CertNet trust registry to be recognised as a verifier
+ * (ADR-0020 addendum 2026-12-12). TEMPORARY: CertNet 0.2 has no verifier registry, so the issuer registry is used
+ * with this type, which no credential ever carries; replaced when CertNet has a verifier registry.
+ */
+export const VERIFIER_ROLE_TYPE = 'https://identra.awncorp.vn/vai/ben-kiem/v1';
+
 /** Metadata claims: always visible, never disclosable (ADR-0001, ADR-0008 section 6). */
 export const METADATA_CLAIMS: readonly string[] = Object.freeze(['iss', 'vct', 'iat', 'nbf', 'exp', 'cnf', 'status']);
 /** Names that can never be a disclosed claim name. */

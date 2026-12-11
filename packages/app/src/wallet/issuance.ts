@@ -198,8 +198,11 @@ function checkMetadata(session: IssuerSession, origin: string, supportedVcts: re
  */
 export function onlyListsUnavailable(result: Pick<CredentialVerificationResult, 'checks' | 'credential'>): boolean {
   const c = result.credential;
-  const uriOk = c?.trustPath === 'did' ? isDidStatusListUri(c.status?.uri) : !!c?.status && isStatusListUri(c.status.uri, c.iss);
-  if (!c?.status || !uriOk || c.status.idx >= STATUS_LIST_ENTRIES) return false;
+  const s = c?.status;
+  // A status list on CertNet (DID path only): the reference is well-formed once core returned it; its size is the list's.
+  const certnetOk = c?.trustPath === 'did' && !!s && 'statusListId' in s;
+  const uriOk = !!s && 'uri' in s && s.idx < STATUS_LIST_ENTRIES && (c?.trustPath === 'did' ? isDidStatusListUri(s.uri) : isStatusListUri(s.uri, c!.iss));
+  if (!certnetOk && !uriOk) return false;
   const { checks } = result;
   const trustListDown = checks.some((c) => c.id === 'issuer_trust' && c.code === 'TRUST_LIST_UNAVAILABLE');
   return checks.every(
@@ -222,10 +225,14 @@ export const didUnresolved = (result: Pick<CredentialVerificationResult, 'checks
  * a credential that would be refused anyway, and to the verified credential afterwards.
  */
 export function matchesDeclaredIssuer(
-  c: { trustPath?: 'x509' | 'did'; iss: unknown; statusUri: unknown },
+  c: { trustPath?: 'x509' | 'did'; iss: unknown; statusUri: unknown; certnetStatus?: boolean },
   declared: { issuerUri: string; issuerDid: string | null },
 ): boolean {
-  if (declared.issuerDid !== null) return (c.trustPath ?? 'did') === 'did' && c.iss === declared.issuerDid && isStatusListUri(c.statusUri, declared.issuerUri);
+  // A DID issuer's status: a list this issuer serves (<issuer URL>/status/<n>), or a list on CertNet, which verification
+  // binds to the DID itself (the list's owner must be the DID's controller account).
+  if (declared.issuerDid !== null) {
+    return (c.trustPath ?? 'did') === 'did' && c.iss === declared.issuerDid && (c.certnetStatus === true || isStatusListUri(c.statusUri, declared.issuerUri));
+  }
   return (c.trustPath ?? 'x509') === 'x509' && c.iss === declared.issuerUri;
 }
 
@@ -554,7 +561,8 @@ export function createIssuance(ctx: WalletContext) {
         // not decodable: verification below says why
       }
       const claimedStatus = claimed && isObject(claimed['status']) && isObject(claimed['status']['status_list']) ? claimed['status']['status_list']['uri'] : undefined;
-      if (claimed && !matchesDeclaredIssuer({ iss: claimed['iss'], statusUri: claimedStatus }, state)) throw new Fail(C.ISSUER_MISMATCH);
+      const claimedCertnet = !!claimed && isObject(claimed['status']) && isObject(claimed['status']['certnet_status_list']) && claimed['status']['status_list'] === undefined;
+      if (claimed && !matchesDeclaredIssuer({ iss: claimed['iss'], statusUri: claimedStatus, certnetStatus: claimedCertnet }, state)) throw new Fail(C.ISSUER_MISMATCH);
       // Exactly what the wallet will rely on when it presents the credential (ADR-0007).
       const result = await verifyStoredCredential(compact, verifyOptionsOf(ctx));
       if (didUnresolved(result)) {
@@ -576,7 +584,8 @@ export function createIssuance(ctx: WalletContext) {
       // status check and onlyListsUnavailable both fail above; a DID kid with iss = the issuer URL is
       // refused in step 3 (iss must be the kid's DID). It stays so that a change in core cannot make
       // the wallet store a credential of a path the issuer did not declare.
-      if (!matchesDeclaredIssuer({ trustPath: credential.trustPath, iss: credential.iss, statusUri: credential.status?.uri }, state)) throw new Fail(C.ISSUER_MISMATCH);
+      const st = credential.status;
+      if (!matchesDeclaredIssuer({ trustPath: credential.trustPath, iss: credential.iss, statusUri: st && 'uri' in st ? st.uri : undefined, certnetStatus: !!st && 'statusListId' in st }, state)) throw new Fail(C.ISSUER_MISMATCH);
       if (credential.vct !== state.vct) throw new Fail(C.ISSUER_ERROR);
       if (!credential.cnfJwk || (await jwkThumbprint(credential.cnfJwk, ctx.hasher)) !== (await jwkThumbprint(publicJwk, ctx.hasher))) throw new Fail(C.CNF_MISMATCH);
       // Every claim of the type must be its own disclosure and absent from the plain payload, or the

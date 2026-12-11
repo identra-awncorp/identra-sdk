@@ -3,7 +3,8 @@
 import { isCertNetDid } from '../did-certnet.js';
 import { splitDidUrl } from '../did-jwk.js';
 import { base64Decode } from '../encoding.js';
-import type { Clock, EcPublicJwk, Hasher, RandomSource, Signer } from '../interfaces.js';
+import type { Clock, EcPublicJwk, Hasher, RandomSource, Signer, StatusReference } from '../interfaces.js';
+import { CERTNET_STATUS_LIST_ID } from '../status/certnet.js';
 import { normalizeEcPublicJwk } from '../jwk.js';
 import { parseCertificate } from '../x509/parse.js';
 import {
@@ -46,9 +47,10 @@ export interface IssueCredentialInput extends IssuerContext {
   cnfJwk?: EcPublicJwk;
   /**
    * `uri` must be `<iss>/status/<n>` (ADR-0015 section 11); with a DID signer
-   * `https://<host>[:port]/<path>/status/<n>` (isDidStatusListUri, ADR-0020 section 6).
+   * `https://<host>[:port]/<path>/status/<n>` (isDidStatusListUri, ADR-0020 section 6). With a DID signer it may
+   * instead be `{ idx, statusListId }`: a status list on CertNet (`status.certnet_status_list`, ADR-0020 addendum 2026-12-12).
    */
-  status: { idx: number; uri: string };
+  status: StatusReference;
   /** Subject claims. */
   claims: Record<string, unknown>;
   /** Names of subject claims made selectively disclosable, each as its own top-level disclosure. */
@@ -127,7 +129,10 @@ export async function issueCredential(input: IssueCredentialInput): Promise<stri
   if (nbf !== undefined && !isNumericDate(nbf)) fail('nbf must be a NumericDate');
   if (exp !== undefined && !isNumericDate(exp)) fail('exp must be a NumericDate');
   if (!Number.isSafeInteger(status?.idx) || status.idx < 0) fail('status.idx must be a non-negative integer');
-  if (hasDidKid(signer) ? !isDidStatusListUri(status.uri) : !isStatusListUri(status.uri, iss)) {
+  if ('statusListId' in status) {
+    if (!hasDidKid(signer)) fail('a status list on CertNet is only for a DID signer');
+    if ('uri' in status || typeof status.statusListId !== 'string' || !CERTNET_STATUS_LIST_ID.test(status.statusListId)) fail('status.statusListId must match [A-Za-z0-9._-]{1,128}');
+  } else if (hasDidKid(signer) ? !isDidStatusListUri(status.uri) : !isStatusListUri(status.uri, iss)) {
     fail(hasDidKid(signer) ? 'status.uri must be https://<host>[:port]/<path>/status/<n>, n in 1..999999999' : 'status.uri must be exactly <iss>/status/<n>, n in 1..999999999');
   }
   if (typeof claims !== 'object' || claims === null || Array.isArray(claims)) fail('claims must be an object');
@@ -161,7 +166,7 @@ export async function issueCredential(input: IssueCredentialInput): Promise<stri
     ...(nbf !== undefined ? [['nbf', nbf]] : []),
     ...(exp !== undefined ? [['exp', exp]] : []),
     ...(jwk ? [['cnf', { jwk }]] : []),
-    ['status', { status_list: { idx: status.idx, uri: status.uri } }],
+    ['status', 'statusListId' in status ? { certnet_status_list: { idx: status.idx, id: status.statusListId } } : { status_list: { idx: status.idx, uri: status.uri } }],
     ...Object.entries(claims),
   ]);
   let compact: string;
@@ -183,7 +188,7 @@ function exactKeys(claims: object, required: readonly string[], optional: readon
 
 /** Diploma: seven disclosable subject claims, `_sd` padded to 10 digests, holder binding, no `exp`. */
 export async function issueDiploma(
-  input: IssuerContext & { iss: string; cnfJwk: EcPublicJwk; status: { idx: number; uri: string }; claims: DiplomaClaims },
+  input: IssuerContext & { iss: string; cnfJwk: EcPublicJwk; status: StatusReference; claims: DiplomaClaims },
 ): Promise<string> {
   exactKeys(input.claims, DIPLOMA_CLAIMS);
   for (const name of DIPLOMA_CLAIMS) {
@@ -205,7 +210,7 @@ const SHA256_BASE64URL = /^[A-Za-z0-9_-]{43}$/;
 
 /** Product lifecycle event: every claim visible, no disclosures, no `cnf`, no `exp`. */
 export async function issueProductEvent(
-  input: IssuerContext & { iss: string; status: { idx: number; uri: string }; claims: ProductEventClaims },
+  input: IssuerContext & { iss: string; status: StatusReference; claims: ProductEventClaims },
 ): Promise<string> {
   if ('cnfJwk' in input) fail('a product event has no holder binding (cnfJwk)');
   const claims = input.claims;

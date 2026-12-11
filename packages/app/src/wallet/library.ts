@@ -204,6 +204,8 @@ export function failureOf(e: unknown): { code: WalletFetchErrorCode; oauthError:
 /** What the caller's request-object check sees: the x5c and the exact signed bytes the library extracted. */
 export interface JarToCheck {
   x5c: unknown;
+  /** The header `kid` when the library took the signer to be a DID (`decentralized_identifier:` client_id). */
+  didUrl?: unknown;
   alg: string;
   header: Record<string, unknown>;
   /** `<header>.<payload>` as received. */
@@ -223,9 +225,12 @@ export async function resolvePresentationRequest(qrText: string, deps: LibraryDe
   const c = new Openid4vpClient({
     callbacks: {
       ...callbacks(deps),
-      verifyJws: async (signer: { method: string; alg: string; x5c?: unknown }, ctx: { signingInput: string; signature: string; protectedHeader: Record<string, unknown> }) => {
-        if (signer.method !== 'x5c') return { verified: false as const };
-        const jwk = await checkJar({ x5c: signer.x5c, alg: signer.alg, header: ctx.protectedHeader, signingInput: ctx.signingInput, signature: ctx.signature });
+      verifyJws: async (signer: { method: string; alg: string; x5c?: unknown; didUrl?: unknown }, ctx: { signingInput: string; signature: string; protectedHeader: Record<string, unknown> }) => {
+        if (signer.method !== 'x5c' && signer.method !== 'did') return { verified: false as const };
+        const jwk = await checkJar({
+          x5c: signer.method === 'x5c' ? signer.x5c : undefined, ...(signer.method === 'did' ? { didUrl: signer.didUrl } : {}),
+          alg: signer.alg, header: ctx.protectedHeader, signingInput: ctx.signingInput, signature: ctx.signature,
+        });
         return jwk ? { verified: true as const, signerJwk: { ...jwk } } : { verified: false as const };
       },
       getX509CertificateMetadata: () => ({ sanDnsNames: [], sanUriNames: [] }),

@@ -152,7 +152,7 @@ describe('did:certnet resolver against contract 0.2.0', () => {
     const r = await w.resolver.resolve(VECTOR_DID);
     assert.equal(errorOf(r), null);
     assert.deepEqual(r.didDocument?.verificationMethod, [{ id: VECTOR_KID, type: 'JsonWebKey2020', controller: VECTOR_DID, publicKeyJwk: VECTOR_JWK }]);
-    assert.deepEqual(r.didDocumentMetadata, { created: '2026-11-13T00:00:00Z', updated: '2026-11-13T00:00:00Z', versionId: 1, deactivated: false });
+    assert.deepEqual(r.didDocumentMetadata, { created: '2026-11-13T00:00:00Z', updated: '2026-11-13T00:00:00Z', versionId: 1, deactivated: false, controllerAddress: 'certnet19rl4cm2hmr8afy4kldpxz3fka4jguq0a5dwu2p' });
     assert.deepEqual(await resolveDidVerificationKey(VECTOR_KID, w.resolver), { ok: true, publicJwk: VECTOR_JWK });
     assert.deepEqual(w.calls.map((c) => c.url), [`${GATEWAY}/v1/dids/did%3Acertnet%3Atestnet%3AzDnaSampleP256Issuer01`]);
   });

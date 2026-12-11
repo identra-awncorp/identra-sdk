@@ -4,7 +4,7 @@
 import { isCertNetDid } from '../did-certnet.js';
 import { resolveDidVerificationKey, splitDidUrl } from '../did-jwk.js';
 import type {
-  CertificateChainValidator, DidResolver, DidTrustRegistry, EcPublicJwk, Hasher, StatusChecker, TrustEntry, TrustRegistry, Verifier,
+  CertificateChainValidator, DidResolver, DidTrustRegistry, EcPublicJwk, Hasher, StatusChecker, StatusReference, TrustEntry, TrustRegistry, Verifier,
 } from '../interfaces.js';
 import { normalizeEcPublicJwk } from '../jwk.js';
 import { checkJwsAlgorithm, verifyJws } from '../jws.js';
@@ -12,6 +12,7 @@ import { ErrorCodes, TrustListUnavailableError, type Check, type CheckId, type E
 import { sanitizeIssuerDisplayName } from '../text.js';
 import type { ParsedCertificate } from '../x509/parse.js';
 import { disclosureSegments, jsonDepthExceeds, MAX_JSON_DEPTH, parseSdJwt, sdShapeProblem, type ParsedSdJwt } from './compact.js';
+import { CERTNET_STATUS_LIST_ID } from '../status/certnet.js';
 import { isDidStatusListUri, isStatusListUri, METADATA_CLAIMS, PRODUCT_STAGE_VCT_PREFIX, productStageVct, SD_JWT_LIMITS, VCT } from './credential-types.js';
 import { checkHolderBinding } from './holder-binding.js';
 
@@ -42,7 +43,7 @@ interface VerifiedCredentialFields {
   iat: number;
   nbf?: number;
   exp?: number;
-  status?: { idx: number; uri: string };
+  status?: StatusReference;
   cnfJwk?: EcPublicJwk;
   /** Subject claims (visible plus verified disclosures); only when the whole result is ok. */
   claims?: Record<string, unknown>;
@@ -200,18 +201,30 @@ async function checkIssuerTrust(o: VerifyCredentialOptions, fingerprint: string,
   return entry;
 }
 
-function statusRef(p: Record<string, unknown>): { idx: number; uri: string } | null {
-  const list = isObject(p['status']) ? p['status']['status_list'] : undefined;
-  if (!isObject(list) || !Number.isSafeInteger(list['idx']) || (list['idx'] as number) < 0 || typeof list['uri'] !== 'string') return null;
-  return { idx: list['idx'] as number, uri: list['uri'] };
+/**
+ * The one status reference of a credential: `status.status_list` `{ idx, uri }` or, ADR-0020 addendum 2026-12-12,
+ * `status.certnet_status_list` `{ idx, id }`. Null when neither or both are there, or the one there is malformed.
+ */
+function statusRef(p: Record<string, unknown>): StatusReference | null {
+  const status = isObject(p['status']) ? p['status'] : {};
+  const list = status['status_list'];
+  const certnet = status['certnet_status_list'];
+  if ((list === undefined) === (certnet === undefined)) return null;
+  const ref = isObject(list) ? list : isObject(certnet) ? certnet : null;
+  if (!ref || !Number.isSafeInteger(ref['idx']) || (ref['idx'] as number) < 0) return null;
+  if (list !== undefined) return typeof ref['uri'] === 'string' ? { idx: ref['idx'] as number, uri: ref['uri'] } : null;
+  return typeof ref['id'] === 'string' && CERTNET_STATUS_LIST_ID.test(ref['id']) ? { idx: ref['idx'] as number, statusListId: ref['id'] } : null;
 }
 
 /** `issuer`: the organisation of an X.509 issuer, or the DID of a DID issuer. */
 async function checkStatus(o: VerifyCredentialOptions, p: Record<string, unknown>, issuer: { maToChuc: string } | { did: string }): Promise<void> {
   const unavailable = (detail: string) => new Failure(ErrorCodes.STATUS_UNAVAILABLE, detail);
   const ref = statusRef(p);
-  if (!ref) throw unavailable('status.status_list with idx and uri is missing or invalid');
-  if ('did' in issuer) {
+  if (!ref) throw unavailable('exactly one of status.status_list { idx, uri } and status.certnet_status_list { idx, id } is required');
+  if ('statusListId' in ref) {
+    // A list on CertNet is bound to a DID issuer (its DID's controller owns it); never to an X.509 issuer.
+    if (!('did' in issuer)) throw unavailable('a status list on CertNet is only for a DID issuer');
+  } else if ('did' in issuer) {
     if (!isDidStatusListUri(ref.uri)) throw unavailable('status uri is not https://<host>/<path>/status/<n>');
   } else if (!isStatusListUri(ref.uri, p['iss'] as string)) throw unavailable('status uri is not <iss>/status/<n>');
   let answer: unknown;

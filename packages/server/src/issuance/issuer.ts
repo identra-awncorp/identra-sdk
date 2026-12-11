@@ -5,7 +5,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   base64UrlDecode, base64UrlEncode, isCertNetDid, issueDiploma, jwkThumbprint, normalizeEcPublicJwk, splitDidUrl, utf8Encode, VCT,
-  type Clock, type DiplomaClaims, type EcPublicJwk, type Hasher, type RandomSource, type Signer, type Verifier,
+  type Clock, type DiplomaClaims, type EcPublicJwk, type Hasher, type RandomSource, type Signer, type Verifier, type StatusReference,
 } from '@identra/sdk-core';
 import { ACCESS_TOKEN_SECONDS, signAccessToken, verifyAccessToken } from './access-token.js';
 import { jsonResponse, oauthError, type HttpRequest, type HttpResponse } from './http.js';
@@ -43,7 +43,9 @@ export const CREDENTIAL_CONFIGURATIONS: Readonly<Record<string, ConfigurationMet
 export interface IssuedEvent {
   offerId: string;
   subjectRef: string;
-  statusUri: string;
+  /** Exactly one of the two: the status list URL, or the id of a status list on CertNet (a DID issuer, ADR-0020 addendum 2026-12-12). */
+  statusUri?: string;
+  statusListId?: string;
   statusIdx: number;
   /** RFC 7638 thumbprint of the wallet key in `cnf.jwk`. */
   cnfThumbprint: string;
@@ -71,7 +73,7 @@ export interface CredentialIssuerConfig {
    */
   signer: Signer;
   /** Reserves a fresh status list entry (StatusListService.allocate); an index is never handed out twice. */
-  allocateStatus(): Promise<{ uri: string; idx: number }>;
+  allocateStatus(): Promise<StatusReference>;
   hasher: Hasher;
   verifier: Verifier;
   random: RandomSource;
@@ -408,7 +410,7 @@ export function createCredentialIssuer(config: CredentialIssuerConfig): Credenti
         const response = await lib.credentialResponse(compact, encryption);
         const cnfThumbprint = await jwkThumbprint(proof.jwk, hasher);
         const { credentialId } = await config.credentials[token.configurationId]!.onIssued({
-          offerId: token.offerId, subjectRef: token.subjectRef, statusUri: status.uri, statusIdx: status.idx, cnfThumbprint, issuedAt,
+          offerId: token.offerId, subjectRef: token.subjectRef, ...('uri' in status ? { statusUri: status.uri } : { statusListId: status.statusListId }), statusIdx: status.idx, cnfThumbprint, issuedAt,
         });
         try {
           const record: IssuedRecord = { configurationId: token.configurationId, encrypted: encryption !== null, cnfThumbprint, nonceHash: base64UrlEncode(await hasher.sha256(utf8Encode(proof.nonce))), ...seal(jti!, compact) };

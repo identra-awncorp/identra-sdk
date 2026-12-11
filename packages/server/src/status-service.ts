@@ -76,8 +76,12 @@ export class StatusListFullError extends Error {
 }
 
 export interface StatusListService {
-  /** A random unused index, already reserved in storage, of the issuer's current list (or the next one). */
-  allocate(issuer: string): Promise<{ uri: string; n: number; idx: number }>;
+  /**
+   * A random unused index, already reserved in storage, of the issuer's current list (or the next one).
+   * `entries`: only indexes below it are handed out (default and maximum STATUS_LIST_ENTRIES), e.g. 1000 for an issuer
+   * whose lists are mirrored on CertNet (ADR-0020 addendum 2026-12-12); a list counts as full sooner, then the next opens.
+   */
+  allocate(issuer: string, opts?: { entries?: number }): Promise<{ uri: string; n: number; idx: number }>;
   /**
    * `opts.storage` replaces the service's storage for this call only, e.g. a storage bound to the
    * caller's database transaction, so the status change commits or rolls back with it.
@@ -174,12 +178,17 @@ export function createStatusListService(options: {
     return found;
   }
 
-  async function allocateIn(issuer: string, n: number): Promise<number | null> {
+  async function allocateIn(issuer: string, n: number, entries: number): Promise<number | null> {
     const stored = await ensureList(issuer, n);
-    for (let attempt = 0; attempt < ALLOCATION_ATTEMPTS; attempt++) {
+    // The smallest power of two covering `entries`; indexes at or above `entries` are drawn again (uniform below it).
+    const mask = 2 ** Math.ceil(Math.log2(entries)) - 1;
+    // A draw outside the range is not an attempt (less than half of the draws on average); the draws are capped too.
+    for (let attempt = 0, draws = 0; attempt < ALLOCATION_ATTEMPTS && draws < ALLOCATION_ATTEMPTS * 8; draws++) {
       const b = random.bytes(3);
-      // 2^17 entries: the low 17 bits of 3 random bytes are uniform.
-      const idx = ((b[0]! << 16) | (b[1]! << 8) | b[2]!) & (STATUS_LIST_ENTRIES - 1);
+      // At most 2^17 entries: the low 17 bits of 3 random bytes are uniform.
+      const idx = ((b[0]! << 16) | (b[1]! << 8) | b[2]!) & mask;
+      if (idx >= entries) continue;
+      attempt++;
       if (statusListEntry(stored.bytes, idx) !== 0 || !(await storage.reserve(issuer, n, idx))) continue;
       // Reserved now. An entry that is not 0 was set without an allocation (data from before the
       // isReserved rule): it stays reserved and unused, so no credential is born revoked.
@@ -240,15 +249,17 @@ export function createStatusListService(options: {
       const held = tokens.get(`${issuer}/${n}`);
       return held ? { iat: held.iat, exp: held.iat + LIFETIME_SECONDS, signerNotAfter: held.signerNotAfter } : null;
     },
-    async allocate(issuer) {
+    async allocate(issuer, opts) {
       check(issuer, 1);
+      const entries = opts?.entries ?? STATUS_LIST_ENTRIES;
+      if (!Number.isSafeInteger(entries) || entries < 1 || entries > STATUS_LIST_ENTRIES) throw new RangeError(`entries must be an integer from 1 to ${STATUS_LIST_ENTRIES}`);
       let n = current.get(issuer);
       if (n === undefined) {
         n = await highestList(issuer);
         current.set(issuer, n);
       }
       for (const list of n < MAX_LIST_NUMBER ? [n, n + 1] : [n]) {
-        const idx = await allocateIn(issuer, list);
+        const idx = await allocateIn(issuer, list, entries);
         if (idx !== null) {
           current.set(issuer, list);
           return { uri: uri(issuer, list), n: list, idx };

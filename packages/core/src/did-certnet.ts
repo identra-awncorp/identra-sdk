@@ -95,6 +95,8 @@ function fromBody(did: string, body: Record<string, unknown>): DidResolutionResu
   }
   const metadata: Record<string, unknown> = {};
   for (const k of ['created', 'updated', 'versionId', 'deactivated']) if (meta?.[k] !== undefined) metadata[k] = meta[k];
+  // The account that controls the DID; a status list on CertNet is the issuer's only when it owns it (status/certnet.ts).
+  if (typeof meta?.['controllerAddress'] === 'string' && meta['controllerAddress'] !== '') metadata['controllerAddress'] = meta['controllerAddress'];
   return { didDocument: document, didDocumentMetadata: metadata, didResolutionMetadata: { contentType: 'application/did+json' } };
 }
 

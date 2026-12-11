@@ -79,13 +79,19 @@ export interface CertificateChainValidator {
   }): Promise<ChainValidationResult>;
 }
 
+/**
+ * Where a credential's status lives: a Token Status List served over HTTPS (`status.status_list`), or, for a DID
+ * issuer, a status list on CertNet (`status.certnet_status_list`, ADR-0020 addendum 2026-12-12).
+ */
+export type StatusReference = { uri: string; idx: number } | { statusListId: string; idx: number };
+
 export interface StatusChecker {
   /**
    * 'unavailable' = no valid list could be obtained or it failed any check (fail-closed, ADR-0013).
    * The issuer is the organisation of an X.509 issuer (`maToChuc`) or the DID of a DID issuer (ADR-0020 section 6).
    */
   check(
-    ref: { uri: string; idx: number },
+    ref: StatusReference,
     issuer: { maToChuc: string } | { did: string },
     /** `fresh`: refetch the list now instead of using a held copy that is still fresh (the holder asked to check again). */
     options?: { fresh?: boolean },

@@ -57,7 +57,7 @@ for (const backend of ['noble', 'webcrypto'] as const) {
     assert.equal(world.issued.length, 1);
     const event = world.issued[0]!;
     assert.equal(event.offerId, offerId);
-    assert.match(event.statusUri, /^https:\/\/api-identra\.awncorp\.vn\/issuers\/truong-mau\/status\/1$/);
+    assert.match(event.statusUri ?? "", /^https:\/\/api-identra\.awncorp\.vn\/issuers\/truong-mau\/status\/1$/);
     assert.deepEqual(await world.issuer.offerStatus(offerId), { status: 'issued', subjectRef: 'sv001', credentialId: 'cred-1' });
 
     // What the wallet stored verifies independently, with a fresh registry and checker over the same HTTP.

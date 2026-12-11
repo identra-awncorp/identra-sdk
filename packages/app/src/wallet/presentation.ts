@@ -6,7 +6,8 @@
 // to client_id and nonce, encrypted to the session key, POSTed to response_uri. decline: forgets the
 // request and, for a trusted verifier when nothing was delivered, POSTs the OpenID4VP error response.
 import {
-  base64UrlDecode, claimSetsNested, createPresentation, decodeCredentialUnverified, normalizeEcPublicJwk, UNSAFE_DISPLAY_TEXT, utf8Decode, utf8Encode,
+  base64UrlDecode, claimSetsNested, createPresentation, decodeCredentialUnverified, isCertNetDid, normalizeEcPublicJwk, resolveDidVerificationKey,
+  sanitizeIssuerDisplayName, splitDidUrl, UNSAFE_DISPLAY_TEXT, utf8Decode, utf8Encode, VERIFIER_ROLE_TYPE,
   type EcPublicJwk, type ErrorCode,
 } from '@identra/sdk-core';
 import { encryptJwe, type JweEnc } from '../jwe.js';
@@ -19,6 +20,12 @@ import { failureOf, matchDcql, resolvePresentationRequest, type JarToCheck } fro
 
 const QR_PREFIX = 'openid4vp://?';
 const CLIENT_ID = /^x509_hash:[A-Za-z0-9_-]{43}$/;
+/** OpenID4VP 1.0 section 5.9.3, for a did:certnet DID only (ADR-0020 addendum 2026-12-12). */
+const DID_CLIENT_ID_PREFIX = 'decentralized_identifier:';
+const didOfClientId = (clientId: string): string | null => {
+  const did = clientId.startsWith(DID_CLIENT_ID_PREFIX) ? clientId.slice(DID_CLIENT_ID_PREFIX.length) : null;
+  return isCertNetDid(did) ? did : null;
+};
 const SKEW_SECONDS = 60;
 const MAX_REQUEST_SECONDS = 600;
 const SIOP_AUDIENCE = 'https://self-issued.me/v2';
@@ -41,7 +48,14 @@ const PIN_MS = MAX_REQUEST_SECONDS * 1000;
 /** Requests a wallet remembers at once; when that many are live, a new delivery is not pinned (and a 503 of that kind is VERIFIER_ERROR). */
 export const MAX_PRESENTATION_PINS = 32;
 
-export type VerifierIdentity = { trusted: true; ten: string; maToChuc: string } | { trusted: false };
+/**
+ * Who asks. X.509 path: the trust-list entry (`ten`, `maToChuc`). DID path (client_id `decentralized_identifier:<did>`):
+ * `did`, and `ten` the name the CertNet trust registry holds for it (sanitised), else the DID itself; show the DID with it.
+ */
+export type VerifierIdentity =
+  | { trusted: true; ten: string; maToChuc: string; did?: undefined }
+  | { trusted: true; ten: string; did: string; maToChuc?: undefined }
+  | { trusted: false };
 
 export interface PresentationMatch {
   credentialId: string;
@@ -141,7 +155,7 @@ function parseQr(qrText: unknown): { clientId: string; requestUri: string; origi
   const clientId = params.get('client_id');
   const requestUri = params.get('request_uri');
   // No request by value, no request_uri_method (GET only), no other client identifier prefix, nothing else.
-  if (names.length !== 2 || clientId === null || requestUri === null || !CLIENT_ID.test(clientId)) throw new Fail(C.REQUEST_INVALID);
+  if (names.length !== 2 || clientId === null || requestUri === null || !(CLIENT_ID.test(clientId) || didOfClientId(clientId) !== null)) throw new Fail(C.REQUEST_INVALID);
   const origin = httpsOrigin(requestUri);
   if (origin === null) throw new Fail(C.URL_NOT_ALLOWED);
   return { clientId, requestUri, origin };
@@ -208,27 +222,52 @@ export function createPresentations(ctx: WalletContext) {
     random: ctx.random,
   });
 
+  /**
+   * The request object's signer, before its signature is checked. X.509 (`x509_hash:`): the x5c chain validates for
+   * profile `request`; the client_id it gives is `x509_hash:<fingerprint>`. DID (`decentralized_identifier:<did>`, only
+   * with the DID trust path configured): no x5c, the header kid is `<did>#<fragment>` of the client_id's DID (checked
+   * before any request), and that key is an `authentication` P-256 key of the DID's current document. CertNet not
+   * answering is DID_RESOLUTION_UNAVAILABLE ("could not be checked"); any other failure refuses the request.
+   */
+  async function requestSigner(jar: JarToCheck, clientId: string): Promise<
+    { jwk: EcPublicJwk; clientId: string; fingerprint: string; organisation: string | undefined; did?: undefined } | { jwk: EcPublicJwk; clientId: string; did: string }
+  > {
+    const did = didOfClientId(clientId);
+    if (did === null) {
+      if (!Array.isArray(jar.x5c) || !jar.x5c.every((c) => typeof c === 'string')) throw new Fail(C.REQUEST_INVALID);
+      const chain = await ctx.chainValidator.validate({ x5c: jar.x5c as string[], profile: 'request', now: ctx.clock.now() });
+      if (!chain.ok || !chain.leaf?.publicJwk || !chain.fingerprint) throw new Fail((chain.code ?? C.CERT_CHAIN_UNTRUSTED) as WalletErrorCode);
+      return { jwk: chain.leaf.publicJwk, clientId: `x509_hash:${chain.fingerprint}`, fingerprint: chain.fingerprint, organisation: chain.leaf.subject.organizationIdentifier };
+    }
+    if (!ctx.dpki) throw new Fail(C.REQUEST_INVALID);
+    const kid = jar.header['kid'];
+    if (jar.x5c !== undefined || 'x5c' in jar.header || typeof kid !== 'string' || jar.didUrl !== kid || splitDidUrl(kid)?.did !== did) throw new Fail(C.CLIENT_ID_MISMATCH);
+    if (ctx.didNetwork !== null && !isCertNetDid(did, ctx.didNetwork)) throw new Fail(C.REQUEST_INVALID);
+    const key = await resolveDidVerificationKey(kid, ctx.dpki.resolver, 'authentication');
+    if (!key.ok) throw new Fail(key.code === 'DID_RESOLUTION_UNAVAILABLE' ? C.DID_RESOLUTION_UNAVAILABLE : key.code === 'ALG_NOT_ALLOWED' ? C.ALG_NOT_ALLOWED : C.KEY_NOT_FOUND);
+    return { jwk: key.publicJwk, clientId, did };
+  }
+
   /** Every rule on the request object (architecture section 9); the code of the first broken one, or the parts the wallet uses. */
   async function checkJar(jar: JarToCheck, qr: { clientId: string; origin: string }) {
     const now = ctx.clock.now();
     if (jar.alg !== 'ES256' || jar.header['alg'] !== 'ES256') throw new Fail(C.ALG_NOT_ALLOWED);
-    if (jar.header['typ'] !== 'oauth-authz-req+jwt' || !Array.isArray(jar.x5c) || !jar.x5c.every((c) => typeof c === 'string')) throw new Fail(C.REQUEST_INVALID);
-    const chain = await ctx.chainValidator.validate({ x5c: jar.x5c as string[], profile: 'request', now });
-    if (!chain.ok || !chain.leaf?.publicJwk || !chain.fingerprint) throw new Fail((chain.code ?? C.CERT_CHAIN_UNTRUSTED) as WalletErrorCode);
+    if (jar.header['typ'] !== 'oauth-authz-req+jwt') throw new Fail(C.REQUEST_INVALID);
+    const signer = await requestSigner(jar, qr.clientId);
     let signature: Uint8Array;
     try {
       signature = base64UrlDecode(jar.signature);
     } catch {
       throw new Fail(C.SIGNATURE_INVALID);
     }
-    if (signature.length !== 64 || !(await ctx.verifier.verify(chain.leaf.publicJwk, utf8Encode(jar.signingInput), signature))) throw new Fail(C.SIGNATURE_INVALID);
+    if (signature.length !== 64 || !(await ctx.verifier.verify(signer.jwk, utf8Encode(jar.signingInput), signature))) throw new Fail(C.SIGNATURE_INVALID);
     let p: Record<string, unknown>;
     try {
       p = JSON.parse(utf8Decode(base64UrlDecode(jar.signingInput.split('.')[1] ?? ''))) as Record<string, unknown>;
     } catch {
       throw new Fail(C.REQUEST_INVALID);
     }
-    if (`x509_hash:${chain.fingerprint}` !== qr.clientId || p['client_id'] !== qr.clientId) throw new Fail(C.CLIENT_ID_MISMATCH);
+    if (signer.clientId !== qr.clientId || p['client_id'] !== qr.clientId) throw new Fail(C.CLIENT_ID_MISMATCH);
     if (p['response_mode'] !== 'direct_post.jwt' || p['response_type'] !== 'vp_token' || p['aud'] !== SIOP_AUDIENCE) throw new Fail(C.REQUEST_INVALID);
     if (httpsOrigin(p['response_uri']) !== qr.origin) throw new Fail(C.URL_NOT_ALLOWED);
     if (typeof p['nonce'] !== 'string' || p['nonce'].length < 16 || (p['state'] !== undefined && typeof p['state'] !== 'string')) throw new Fail(C.REQUEST_INVALID);
@@ -266,7 +305,7 @@ export function createPresentations(ctx: WalletContext) {
     // ADR-0008 section 5: each later option only shrinks the first, so "share less" never adds a field.
     if (!claimSetsNested(claimSets as string[][])) throw new Fail(C.REQUEST_INVALID);
     return {
-      jwk: chain.leaf.publicJwk, fingerprint: chain.fingerprint, organisation: chain.leaf.subject.organizationIdentifier,
+      ...signer,
       state: {
         nonce: p['nonce'], state: p['state'] as string | undefined, responseUri: p['response_uri'] as string,
         encryptionJwk: { ...publicJwk, ...(typeof key['kid'] === 'string' ? { kid: key['kid'] } : {}) }, enc,
@@ -350,14 +389,21 @@ export function createPresentations(ctx: WalletContext) {
         throw new Fail(fetchFailure ?? (answered === 404 ? C.REQUEST_EXPIRED : f.code === 'ISSUER_ERROR' ? C.REQUEST_INVALID : f.code));
       }
       if (!checked) throw new Fail(C.REQUEST_INVALID);
-      let entry;
+      let identity: VerifierIdentity;
       try {
-        entry = await ctx.trustRegistry.lookup(checked.fingerprint, ctx.clock.now());
+        if (checked.did !== undefined) {
+          // DID path: recognised as a verifier in the CertNet trust registry (TEMPORARY: CertNet 0.2 has no verifier registry).
+          const trust = await ctx.dpki!.trustRegistry.lookupIssuer(checked.did, VERIFIER_ROLE_TYPE, ctx.clock.now());
+          identity = trust.trusted ? { trusted: true, ten: sanitizeIssuerDisplayName(trust.displayName) ?? checked.did, did: checked.did } : { trusted: false };
+        } else {
+          const entry = await ctx.trustRegistry.lookup(checked.fingerprint, ctx.clock.now());
+          identity = entry !== null && entry.mucDich === 'request' && entry.maToChuc === checked.organisation ? { trusted: true, ten: entry.ten, maToChuc: entry.maToChuc } : { trusted: false };
+        }
       } catch {
         // Fail closed (TrustListUnavailableError or any other failure): the wallet cannot tell the user who is asking.
         throw new Fail(C.TRUST_LIST_UNAVAILABLE);
       }
-      const trusted = entry !== null && entry.mucDich === 'request' && entry.maToChuc === checked.organisation;
+      const trusted = identity.trusted;
       const s = checked.state;
       const matches = await match(s.query, s.queryId, s.claimSets);
       const state: RequestState = {
@@ -373,7 +419,7 @@ export function createPresentations(ctx: WalletContext) {
       }
       const resolved: ResolvedPresentation = {
         clientId: qr.clientId,
-        verifier: trusted ? { trusted: true, ten: entry!.ten, maToChuc: entry!.maToChuc } : { trusted: false },
+        verifier: identity,
         ...(trusted ? {} : { warning: C.VERIFIER_NOT_TRUSTED }),
         // Free text from an unverified party under a warning would be an impersonation tool.
         ...(trusted && s.purpose !== undefined ? { purpose: s.purpose } : {}),

@@ -4,6 +4,7 @@ import { isCertNetDid } from '../did-certnet.js';
 import { resolveDidVerificationKey } from '../did-jwk.js';
 import type { CertificateChainValidator, Clock, DidResolver, EcPublicJwk, HttpFetch, StatusChecker, TrustRegistry, Verifier } from '../interfaces.js';
 import { createTokenCache, fetchToken, type SeenStore } from '../token-cache.js';
+import { CERTNET_STATUS_LIST_ID, type CertNetStatusLists } from './certnet.js';
 import { STATUS_LIST_ENTRIES, type StatusList } from './list.js';
 import { checkStatusListSigner, STATUS_LIST_TOKEN_MAX_BYTES, verifyDidStatusListToken, verifyStatusListTokenSigned } from './token.js';
 
@@ -36,6 +37,11 @@ export function createStatusListChecker(options: {
   seen?: SeenStore;
   /** Resolves DID issuers' keys (ADR-0020 section 6); without it a DID issuer's status is 'unavailable'. */
   didResolver?: DidResolver;
+  /**
+   * Status lists on CertNet (createCertNetStatusLists, ADR-0020 addendum 2026-12-12); needs `didResolver`.
+   * Without it a `{ statusListId, idx }` reference is 'unavailable'.
+   */
+  certnetStatusLists?: CertNetStatusLists;
 }): StatusChecker {
   const { fetch: httpFetch, verifier, chainValidator, trustRegistry, clock, seen } = options;
   const { didResolver } = options;
@@ -43,6 +49,25 @@ export function createStatusListChecker(options: {
     if (typeof fn !== 'function') throw new TypeError(`${name} is required`);
   }
   if (didResolver !== undefined && typeof didResolver?.resolve !== 'function') throw new TypeError('didResolver must be a DidResolver');
+  const { certnetStatusLists } = options;
+  if (certnetStatusLists !== undefined && typeof certnetStatusLists?.fetchList !== 'function') throw new TypeError('certnetStatusLists must be CertNetStatusLists');
+  if (certnetStatusLists !== undefined && didResolver === undefined) throw new TypeError('certnetStatusLists needs a didResolver');
+
+  /**
+   * A status on CertNet: the list must be owned by the account that controls the issuer's DID (the DID's
+   * `controllerAddress`), so no list of another account can stand in for the issuer's. Asked of the gateway at
+   * every check (ETag); any failure is 'unavailable'.
+   */
+  async function checkOnCertNet(ref: { statusListId: unknown; idx: number }, did: unknown): Promise<'valid' | 'revoked' | 'suspended' | 'unavailable'> {
+    if (!certnetStatusLists || !didResolver || !isCertNetDid(did)) return 'unavailable';
+    if (typeof ref.statusListId !== 'string' || !CERTNET_STATUS_LIST_ID.test(ref.statusListId)) return 'unavailable';
+    const [resolution, list] = await Promise.all([didResolver.resolve(did), certnetStatusLists.fetchList(ref.statusListId)]);
+    const controller = resolution.didDocument ? resolution.didDocumentMetadata['controllerAddress'] : undefined;
+    if (typeof controller !== 'string' || controller === '' || !list || list.owner !== controller) return 'unavailable';
+    // Strictly below maxIndex: the contract does not say whether maxIndex itself is an index.
+    if (ref.idx >= list.maxIndex) return 'unavailable';
+    return list.entries.get(ref.idx) ?? 'valid';
+  }
 
   // Keyed by [kind, issuer organisation or DID, URI]: a token is verified, cached and recorded in
   // `seen` only for the issuer the caller asked about, so a list signed by another trusted
@@ -74,26 +99,34 @@ export function createStatusListChecker(options: {
     async check(ref, issuer, options) {
       const force = options?.fresh === true;
       try {
-        if (typeof ref?.uri !== 'string' || !ref.uri.startsWith('https://')) return 'unavailable';
-        if (!Number.isSafeInteger(ref.idx) || ref.idx < 0 || ref.idx >= STATUS_LIST_ENTRIES) return 'unavailable';
+        const r = ref as { uri?: unknown; statusListId?: unknown; idx: number };
+        if (r?.statusListId !== undefined) {
+          const { maToChuc, did } = issuer as { maToChuc?: unknown; did?: unknown };
+          // CertNet lists are of DID issuers only; one reference names one place.
+          if (r.uri !== undefined || maToChuc !== undefined || !Number.isSafeInteger(r.idx) || r.idx < 0) return 'unavailable';
+          return await checkOnCertNet(r as { statusListId: unknown; idx: number }, did);
+        }
+        const h = ref as { uri: string; idx: number };
+        if (typeof h?.uri !== 'string' || !h.uri.startsWith('https://')) return 'unavailable';
+        if (!Number.isSafeInteger(h.idx) || h.idx < 0 || h.idx >= STATUS_LIST_ENTRIES) return 'unavailable';
         const { maToChuc, did } = issuer as { maToChuc?: unknown; did?: unknown };
         if (maToChuc !== undefined && did !== undefined) return 'unavailable';
         if (did !== undefined) {
           if (!didResolver || !isCertNetDid(did)) return 'unavailable';
-          const held = await cache.get(keyOf('did', did, ref.uri), { force });
+          const held = await cache.get(keyOf('did', did, h.uri), { force });
           if (!held || !('kid' in held.signer)) return 'unavailable';
           // Re-checked on every use: the key must still be an assertionMethod key of the DID.
           const key = await resolveDidVerificationKey(held.signer.kid, didResolver);
           if (!key.ok || key.publicJwk.x !== held.signer.publicJwk.x || key.publicJwk.y !== held.signer.publicJwk.y) return 'unavailable';
-          return ANSWERS[held.list.getStatus(ref.idx)] ?? 'unavailable';
+          return ANSWERS[held.list.getStatus(h.idx)] ?? 'unavailable';
         }
         if (typeof maToChuc !== 'string' || maToChuc === '') return 'unavailable';
-        const held = await cache.get(keyOf('x509', maToChuc, ref.uri), { force });
+        const held = await cache.get(keyOf('x509', maToChuc, h.uri), { force });
         if (!held || !('fingerprint' in held.signer)) return 'unavailable';
         // Re-checked on every use: the signer may have left the trust list since, and the list
         // must be signed by the organisation that issued this credential.
         if (await checkStatusListSigner(trustRegistry, held.signer, maToChuc, clock.now())) return 'unavailable';
-        return ANSWERS[held.list.getStatus(ref.idx)] ?? 'unavailable';
+        return ANSWERS[held.list.getStatus(h.idx)] ?? 'unavailable';
       } catch {
         return 'unavailable';
       }
